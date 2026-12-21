@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DiagNode — Monitoring & Diagnostik Hardware Instansi</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&display=swap" rel="stylesheet" />
+  <script src="https://unpkg.com/feather-icons"></script>
+  <script src="https://cdn.jsdelivr.net/npm/apexcharts"></script>
+  <link rel="stylesheet" href="/assets/css/noble-light.css" />
+</head>
+<body>
+  <!-- NobleUI Light Login Screen -->
+  <div class="auth-wrapper" id="loginScreen">
+    <div class="auth-card">
+      <div class="auth-brand">Diag<span>Node</span></div>
+      <p class="auth-subtitle">Masuk ke Dashboard Monitoring &amp; Diagnostik Hardware Instansi</p>
+      <div class="auth-error hidden" id="loginError"></div>
+      <form onsubmit="submitLogin(event)">
+        <div class="form-group">
+          <label>Username</label>
+          <input type="text" id="loginUsername" class="form-control" placeholder="Masukkan username" autocomplete="username" required />
+        </div>
+        <div class="form-group">
+          <label>Password</label>
+          <input type="password" id="loginPassword" class="form-control" placeholder="Masukkan password" autocomplete="current-password" required />
+        </div>
+        <button type="submit" class="btn btn-primary" style="width:100%;margin-top:6px;padding:10px;" id="loginBtn">
+          <i data-feather="log-in"></i> Masuk ke Aplikasi
+        </button>
+      </form>
+      <div class="auth-footer">
+        Role akses: <strong>Admin</strong> &amp; <strong>Teknisi</strong>
+      </div>
+    </div>
+  </div>
+
+  <div class="main-wrapper hidden" id="mainApp">
+    <!-- NobleUI Light Sidebar -->
+    <nav class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <a href="#" class="sidebar-brand" onclick="navigate('dashboard'); return false;">
+          Diag<span>Node</span>
+        </a>
+        <button class="sidebar-toggler" id="sidebarToggle" title="Toggle Sidebar">
+          <i data-feather="menu"></i>
+        </button>
+      </div>
+      <div class="sidebar-body">
+        <ul class="nav">
+          <li class="nav-item nav-category">MAIN</li>
+          <li class="nav-item">
+            <a href="#" class="nav-link active" data-view="dashboard" onclick="navigate('dashboard'); return false;">
+              <i class="link-icon" data-feather="box"></i>
+              <span class="link-title">Dashboard</span>
+            </a>
+          </li>
+
+          <li class="nav-item nav-category">MONITORING</li>
+          <li class="nav-item">
+            <a href="#" class="nav-link" data-view="devices" onclick="navigate('devices'); return false;">
+              <i class="link-icon" data-feather="monitor"></i>
+              <span class="link-title">Perangkat PC / Laptop</span>
+            </a>
+          </li>
+          <li class="nav-item">
+            <a href="#" class="nav-link" data-view="alerts" onclick="navigate('alerts'); return false;">
+              <i class="link-icon" data-feather="alert-triangle"></i>
+              <span class="link-title">Darurat &amp; Peringatan</span>
+              <span class="badge badge-danger-soft ms-auto" id="sidebarAlertBadge">0</span>
+            </a>
+          </li>
+
+          <li class="nav-item nav-category">MANAJEMEN</li>
+          <li class="nav-item">
+            <a href="#" class="nav-link" data-view="sites" onclick="navigate('sites'); return false;">
+              <i class="link-icon" data-feather="map-pin"></i>
+              <span class="link-title">Site / Group</span>
+            </a>
+          </li>
+          <li class="nav-item">
+            <a href="#" class="nav-link" data-view="register" onclick="navigate('register'); return false;">
+              <i class="link-icon" data-feather="plus-circle"></i>
+              <span class="link-title">Registrasi Perangkat</span>
+            </a>
+          </li>
+          <li class="nav-item hidden" id="navUsersItem">
+            <a href="#" class="nav-link" data-view="users" onclick="navigate('users'); return false;">
+              <i class="link-icon" data-feather="users"></i>
+              <span class="link-title">Manajemen User</span>
+            </a>
+          </li>
+
+          <li class="nav-item nav-category">JARINGAN &amp; AGENT</li>
+          <li class="nav-item">
+            <a href="#" class="nav-link" data-view="network" onclick="navigate('network'); return false;">
+              <i class="link-icon" data-feather="globe"></i>
+              <span class="link-title">Blok IP &amp; MikroTik</span>
+            </a>
+          </li>
+          <li class="nav-item">
+            <a href="#" class="nav-link" data-view="agent" onclick="navigate('agent'); return false;">
+              <i class="link-icon" data-feather="cpu"></i>
+              <span class="link-title">Panduan Agent</span>
+            </a>
+          </li>
+        </ul>
+
+        <div class="sidebar-footer-card">
+          <div class="sf-title">Standar Skor Kesehatan</div>
+          <div class="sf-row"><span class="dot dot-high"></span> 80–100% High (Aman)</div>
+          <div class="sf-row"><span class="dot dot-med"></span> 50–79% Medium</div>
+          <div class="sf-row"><span class="dot dot-low"></span> 30–49% Low</div>
+          <div class="sf-row"><span class="dot dot-crit"></span> 0–29% Darurat</div>
+        </div>
+      </div>
+    </nav>
+
+    <!-- Page Content Wrapper -->
+    <div class="page-wrapper">
+      <!-- Top Navbar -->
+      <nav class="navbar">
+        <div class="navbar-left">
+          <button class="mobile-menu-btn" id="mobileMenuBtn">
+            <i data-feather="menu"></i>
+          </button>
+          <div class="search-form">
+            <i data-feather="search" class="search-icon"></i>
+            <input type="text" id="globalSearch" placeholder="Cari operator, MAC, IP, unit kerja..." oninput="handleGlobalSearch(this.value)" />
+          </div>
+        </div>
+        <div class="navbar-right">
+          <div class="live-pill" id="livePill" title="Status koneksi real-time SSE ke server Axum">
+            <span class="live-dot"></span>
+            <span id="liveText">Live Real-time</span>
+          </div>
+          <button class="nav-icon-btn" onclick="refreshAll()" title="Refresh Data">
+            <i data-feather="refresh-cw"></i>
+          </button>
+          <button class="nav-icon-btn" onclick="navigate('alerts')" title="Perangkat Darurat">
+            <i data-feather="bell"></i>
+            <span class="bell-indicator hidden" id="bellDot"></span>
+          </button>
+          <div class="profile-chip">
+            <div class="avatar" id="userAvatar">AD</div>
+            <div class="profile-meta">
+              <span class="profile-name" id="userFullName">Admin Instansi</span>
+              <span class="profile-role" id="userRoleLabel">Admin</span>
+            </div>
+            <button class="nav-icon-btn" onclick="handleLogout()" title="Keluar / Logout" style="margin-left:4px;">
+              <i data-feather="log-out"></i>
+            </button>
+          </div>
+        </div>
+      </nav>
+
+      <!-- Main Dynamic View Container -->
+      <main class="page-content" id="appContent">
+        <!-- Rendered dynamically by app.js -->
+      </main>
+
+      <footer class="footer">
+        <p>DiagNode v1.0 — Sistem Pemantauan &amp; Diagnostik Hardware Real-time (Rust Axum + SQLite)</p>
+        <p class="text-muted">Tema Light terinspirasi NobleUI Demo 1</p>
+      </footer>
+    </div>
+  </div>
+
+  <!-- Edit Device Modal -->
+  <div class="modal-backdrop hidden" id="editModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h5>Edit Data Perangkat &amp; Operator</h5>
+        <button class="icon-close" onclick="closeEditModal()"><i data-feather="x"></i></button>
+      </div>
+      <form id="editDeviceForm" onsubmit="submitEditDevice(event)">
+        <div class="modal-body">
+          <div class="form-group">
+            <label>MAC Address (Permanen — Tidak Dapat Diubah)</label>
+            <input type="text" id="editMac" class="form-control" readonly />
+          </div>
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label>Nama Operator / Pemakai</label>
+              <input type="text" id="editOperator" class="form-control" required />
+            </div>
+            <div class="form-group">
+              <label>Static IP LAN (MikroTik)</label>
+              <input type="text" id="editIp" class="form-control" required />
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label>Site / Group (Fakultas / Unit / Lembaga)</label>
+              <select id="editDept" class="form-control" required></select>
+            </div>
+            <div class="form-group">
+              <label>Lokasi / Ruangan</label>
+              <input type="text" id="editLoc" class="form-control" required />
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label>Tipe Perangkat</label>
+              <select id="editType" class="form-control">
+                <option value="pc">PC Desktop</option>
+                <option value="laptop">Laptop</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Network Block / Subnet</label>
+              <input type="text" id="editSubnet" class="form-control" required />
+            </div>
+          </div>
+          <div class="form-group">
+            <label>Catatan</label>
+            <textarea id="editNotes" class="form-control" rows="2"></textarea>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-light" onclick="closeEditModal()">Batal</button>
+          <button type="submit" class="btn btn-primary">Simpan Perubahan</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Adopt Device Modal -->
+  <div class="modal-backdrop hidden" id="adoptModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h5>Adopt Perangkat Baru dari Agent</h5>
+        <button class="icon-close" onclick="closeAdoptModal()"><i data-feather="x"></i></button>
+      </div>
+      <form onsubmit="submitAdoptDevice(event)">
+        <div class="modal-body">
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label>MAC Address (Permanen)</label>
+              <input type="text" id="adoptMac" class="form-control mono" readonly />
+            </div>
+            <div class="form-group">
+              <label>Hostname Terdeteksi</label>
+              <input type="text" id="adoptHostname" class="form-control mono" readonly />
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label>Nama Operator / Pemakai *</label>
+              <input type="text" id="adoptOperator" class="form-control" placeholder="Contoh: Drs. Ahmad Fauzi" required />
+            </div>
+            <div class="form-group">
+              <label>Static IP LAN (MikroTik) *</label>
+              <input type="text" id="adoptIp" class="form-control mono" required />
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label>Site / Group (Fakultas / Unit / Lembaga) *</label>
+              <select id="adoptDept" class="form-control" required></select>
+            </div>
+            <div class="form-group">
+              <label>Lokasi / Ruangan *</label>
+              <input type="text" id="adoptLoc" class="form-control" placeholder="Contoh: Gedung A — Lab 2" required />
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label>Tipe Perangkat</label>
+              <select id="adoptType" class="form-control">
+                <option value="pc">PC Desktop</option>
+                <option value="laptop">Laptop</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Blok Jaringan / Subnet</label>
+              <input type="text" id="adoptSubnet" class="form-control mono" required />
+            </div>
+          </div>
+          <div class="form-group">
+            <label>Catatan</label>
+            <textarea id="adoptNotes" class="form-control" rows="2" placeholder="Opsional"></textarea>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-light" onclick="closeAdoptModal()">Batal</button>
+          <button type="submit" class="btn btn-success">
+            <i data-feather="check-circle"></i> Konfirmasi Adopt &amp; Simpan
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Edit User Modal (Admin) -->
+  <div class="modal-backdrop hidden" id="editUserModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h5>Edit User &amp; Reset Password</h5>
+        <button class="icon-close" onclick="closeEditUserModal()"><i data-feather="x"></i></button>
+      </div>
+      <form onsubmit="submitEditUser(event)">
+        <div class="modal-body">
+          <input type="hidden" id="editUserId" />
+          <div class="form-group">
+            <label>Username</label>
+            <input type="text" id="editUserUsername" class="form-control" readonly />
+          </div>
+          <div class="form-group">
+            <label>Nama Lengkap</label>
+            <input type="text" id="editUserFullName" class="form-control" required />
+          </div>
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label>Role</label>
+              <select id="editUserRole" class="form-control">
+                <option value="admin">Admin</option>
+                <option value="teknisi">Teknisi</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Status Akun</label>
+              <select id="editUserActive" class="form-control">
+                <option value="true">Aktif</option>
+                <option value="false">Nonaktif</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-group">
+            <label>Password Baru (kosongkan jika tidak ingin mengubah)</label>
+            <input type="password" id="editUserPassword" class="form-control" placeholder="Minimal 6 karakter" minlength="6" />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-light" onclick="closeEditUserModal()">Batal</button>
+          <button type="submit" class="btn btn-primary">Simpan Perubahan</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Device Real-time Ping & Agent Activity Log Modal -->
+  <div class="modal-backdrop hidden" id="logModal">
+    <div class="modal-card" style="max-width:780px;">
+      <div class="modal-header">
+        <div>
+          <h5 id="logModalTitle">Log Real-time Ping &amp; Aktivitas Agent</h5>
+          <div class="text-muted mono" style="font-size:12px;" id="logModalSubtitle"></div>
+        </div>
+        <button class="icon-close" onclick="closeLogModal()"><i data-feather="x"></i></button>
+      </div>
+      <div class="modal-body" style="max-height:75vh;overflow-y:auto;">
+        <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <button class="btn btn-primary btn-sm" id="btnToggleAutoPing" onclick="toggleAutoPing()">
+              <i data-feather="activity"></i> Mulai Auto-Ping (3 dtk)
+            </button>
+            <button class="btn btn-light btn-sm" onclick="runSinglePing()">
+              <i data-feather="radio"></i> Ping Sekali
+            </button>
+            <button class="btn btn-light btn-sm" onclick="loadDeviceLogs()">
+              <i data-feather="refresh-cw"></i> Refresh Log
+            </button>
+          </div>
+          <div id="pingLiveStatus" class="mono" style="font-size:12px;"></div>
+        </div>
+
+        <div style="margin-bottom:14px;">
+          <div style="font-size:12px;font-weight:600;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px;">
+            Live Ping Console (ICMP Real-time)
+          </div>
+          <div class="code-block" id="pingConsole" style="min-height:95px;max-height:150px;overflow-y:auto;">Klik "Ping Sekali" atau "Mulai Auto-Ping" untuk memantau koneksi IP perangkat secara real-time...</div>
+        </div>
+
+        <div>
+          <div style="font-size:12px;font-weight:600;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px;">
+            Log Aktivitas Agent (Cek Hardware, Software, Jaringan &amp; Ping)
+          </div>
+          <div class="code-block" id="agentLogConsole" style="min-height:200px;max-height:290px;overflow-y:auto;">Memuat log aktivitas agent...</div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-light" onclick="closeLogModal()">Tutup</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="/assets/js/app.js"></script>
+</body>
+</html>

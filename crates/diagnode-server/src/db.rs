@@ -1,0 +1,1176 @@
+use argon2::{
+    password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
+use chrono::{DateTime, Duration, Utc};
+use diagnode_shared::{
+    evaluate_overall_health, ip_in_cidr, normalize_mac, AdoptDeviceRequest,
+    CreateNetworkConfigRequest, CreateSiteGroupRequest, CreateUserRequest, DashboardStats,
+    DeviceLogEntry, DeviceRecord, DeviceType, HealthCategory, LoginResponse, NetworkConfig,
+    OverallHealthSummary, RegisterDeviceRequest, SiteGroup, TelemetryHistoryPoint,
+    TelemetryPayload, UpdateDeviceRequest, UpdateUserRequest, UserInfo, UserRole,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+#[derive(Clone)]
+pub struct Database {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl Database {
+    pub fn open(path: &str) -> rusqlite::Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS network_blocks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cidr TEXT NOT NULL UNIQUE,
+                description TEXT NOT NULL,
+                mikrotik_dhcp_server TEXT NOT NULL DEFAULT 'dhcp1',
+                gateway_ip TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS sites (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                category TEXT NOT NULL DEFAULT 'Fakultas',
+                code TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                default_subnet TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS devices (
+                id TEXT PRIMARY KEY,
+                mac_address TEXT NOT NULL UNIQUE,
+                static_ip TEXT NOT NULL,
+                last_reported_ip TEXT,
+                operator_name TEXT NOT NULL,
+                department TEXT NOT NULL,
+                location TEXT NOT NULL,
+                device_type TEXT NOT NULL,
+                network_block TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                adopted INTEGER NOT NULL DEFAULT 1,
+                last_seen TEXT,
+                created_at TEXT NOT NULL,
+                latest_telemetry_json TEXT,
+                latest_health_json TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS telemetry_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_mac TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                overall_score INTEGER NOT NULL,
+                cpu_temp_c REAL NOT NULL,
+                cpu_usage_pct REAL NOT NULL,
+                memory_usage_pct REAL NOT NULL,
+                gpu_temp_c REAL NOT NULL,
+                power_health INTEGER NOT NULL,
+                storage_health INTEGER NOT NULL,
+                FOREIGN KEY (device_mac) REFERENCES devices(mac_address) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_history_mac_ts
+                ON telemetry_history(device_mac, timestamp DESC);
+
+            CREATE TABLE IF NOT EXISTS device_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_mac TEXT NOT NULL,
+                timestamp TEXT NOT NULL,
+                level TEXT NOT NULL,
+                category TEXT NOT NULL,
+                message TEXT NOT NULL,
+                FOREIGN KEY (device_mac) REFERENCES devices(mac_address) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_logs_mac_ts
+                ON device_logs(device_mac, id DESC);
+
+            CREATE TABLE IF NOT EXISTS users (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL UNIQUE,
+                full_name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('admin', 'teknisi')),
+                active INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                last_login TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            ",
+        )?;
+
+        // Safe migration for existing SQLite databases created before `adopted` column existed
+        let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN adopted INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    pub fn list_sites(&self) -> rusqlite::Result<Vec<SiteGroup>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, category, code, description, default_subnet FROM sites ORDER BY category ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SiteGroup {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                category: row.get(2)?,
+                code: row.get(3)?,
+                description: row.get(4)?,
+                default_subnet: row.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn add_site(&self, req: &CreateSiteGroupRequest) -> Result<SiteGroup, String> {
+        let name = req.name.trim();
+        if name.is_empty() {
+            return Err("Nama Site / Group wajib diisi".to_string());
+        }
+        let category = if req.category.trim().is_empty() {
+            "Fakultas"
+        } else {
+            req.category.trim()
+        };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO sites (name, category, code, description, default_subnet) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                name,
+                category,
+                req.code.trim(),
+                req.description.trim(),
+                req.default_subnet.trim()
+            ],
+        )
+        .map_err(|e| format!("Gagal menambah Site / Group (nama mungkin sudah ada): {e}"))?;
+        let id = conn.last_insert_rowid();
+        Ok(SiteGroup {
+            id,
+            name: name.to_string(),
+            category: category.to_string(),
+            code: req.code.trim().to_string(),
+            description: req.description.trim().to_string(),
+            default_subnet: req.default_subnet.trim().to_string(),
+        })
+    }
+
+    pub fn delete_site(&self, id: i64) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM sites WHERE id = ?1", params![id])
+    }
+
+    pub fn is_empty(&self) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM devices", [], |r| r.get(0))?;
+        Ok(count == 0)
+    }
+
+    pub fn list_networks(&self) -> rusqlite::Result<Vec<NetworkConfig>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, cidr, description, mikrotik_dhcp_server, gateway_ip FROM network_blocks ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(NetworkConfig {
+                id: row.get(0)?,
+                cidr: row.get(1)?,
+                description: row.get(2)?,
+                mikrotik_dhcp_server: row.get(3)?,
+                gateway_ip: row.get(4)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn add_network(&self, req: &CreateNetworkConfigRequest) -> rusqlite::Result<NetworkConfig> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO network_blocks (cidr, description, mikrotik_dhcp_server, gateway_ip) VALUES (?1, ?2, ?3, ?4)",
+            params![
+                req.cidr.trim(),
+                req.description.trim(),
+                req.mikrotik_dhcp_server.trim(),
+                req.gateway_ip.trim()
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(NetworkConfig {
+            id,
+            cidr: req.cidr.trim().to_string(),
+            description: req.description.trim().to_string(),
+            mikrotik_dhcp_server: req.mikrotik_dhcp_server.trim().to_string(),
+            gateway_ip: req.gateway_ip.trim().to_string(),
+        })
+    }
+
+    pub fn delete_network(&self, id: i64) -> rusqlite::Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM network_blocks WHERE id = ?1", params![id])
+    }
+
+    pub fn register_device(&self, req: &RegisterDeviceRequest) -> Result<DeviceRecord, String> {
+        let mac = normalize_mac(&req.mac_address);
+        if mac.len() != 17 {
+            return Err("Format MAC Address tidak valid (contoh: AA:BB:CC:DD:EE:FF)".to_string());
+        }
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now();
+
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO devices (
+                id, mac_address, static_ip, operator_name, department, location,
+                device_type, network_block, notes, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                mac,
+                req.static_ip.trim(),
+                req.operator_name.trim(),
+                req.department.trim(),
+                req.location.trim(),
+                req.device_type.as_str(),
+                req.network_block.trim(),
+                req.notes.trim(),
+                now.to_rfc3339()
+            ],
+        )
+        .map_err(|e| format!("Gagal mendaftarkan perangkat (MAC mungkin sudah terdaftar): {e}"))?;
+
+        drop(conn);
+        self.get_device_by_mac(&mac)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Perangkat tidak ditemukan setelah registrasi".to_string())
+    }
+
+    pub fn update_device(
+        &self,
+        mac_raw: &str,
+        req: &UpdateDeviceRequest,
+    ) -> Result<DeviceRecord, String> {
+        let mac = normalize_mac(mac_raw);
+        let existing = self
+            .get_device_by_mac(&mac)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Perangkat tidak ditemukan".to_string())?;
+
+        let static_ip = req
+            .static_ip
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(&existing.static_ip);
+        let operator_name = req
+            .operator_name
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(&existing.operator_name);
+        let department = req
+            .department
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(&existing.department);
+        let location = req
+            .location
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(&existing.location);
+        let device_type = req
+            .device_type
+            .as_ref()
+            .unwrap_or(&existing.device_type)
+            .as_str();
+        let network_block = req
+            .network_block
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(&existing.network_block);
+        let notes = req
+            .notes
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(&existing.notes);
+
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE devices SET
+                static_ip = ?1,
+                operator_name = ?2,
+                department = ?3,
+                location = ?4,
+                device_type = ?5,
+                network_block = ?6,
+                notes = ?7
+             WHERE mac_address = ?8",
+            params![
+                static_ip,
+                operator_name,
+                department,
+                location,
+                device_type,
+                network_block,
+                notes,
+                mac
+            ],
+        )
+        .map_err(|e| format!("Gagal memperbarui perangkat: {e}"))?;
+
+        drop(conn);
+        self.get_device_by_mac(&mac)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Perangkat tidak ditemukan".to_string())
+    }
+
+    pub fn delete_device(&self, mac_raw: &str) -> rusqlite::Result<usize> {
+        let mac = normalize_mac(mac_raw);
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM devices WHERE mac_address = ?1", params![mac])
+    }
+
+    pub fn adopt_device(
+        &self,
+        mac_raw: &str,
+        req: &AdoptDeviceRequest,
+    ) -> Result<DeviceRecord, String> {
+        let mac = normalize_mac(mac_raw);
+        let existing = self
+            .get_device_by_mac(&mac)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Perangkat tidak ditemukan".to_string())?;
+        if existing.adopted {
+            return Err("Perangkat ini sudah di-adopt sebelumnya.".to_string());
+        }
+        if req.operator_name.trim().is_empty() {
+            return Err("Nama operator wajib diisi saat proses Adopt.".to_string());
+        }
+        if req.department.trim().is_empty() {
+            return Err("Site / Group (Fakultas/Unit Kerja/Lembaga) wajib dipilih.".to_string());
+        }
+
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE devices SET
+                    adopted = 1,
+                    operator_name = ?1,
+                    department = ?2,
+                    location = ?3,
+                    static_ip = ?4,
+                    device_type = ?5,
+                    network_block = ?6,
+                    notes = ?7
+                 WHERE mac_address = ?8",
+                params![
+                    req.operator_name.trim(),
+                    req.department.trim(),
+                    req.location.trim(),
+                    req.static_ip.trim(),
+                    req.device_type.as_str(),
+                    req.network_block.trim(),
+                    req.notes.trim(),
+                    mac
+                ],
+            )
+            .map_err(|e| format!("Gagal melakukan adopt perangkat: {e}"))?;
+        }
+
+        self.get_device_by_mac(&mac)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Perangkat tidak ditemukan setelah adopt".to_string())
+    }
+
+    pub fn ingest_telemetry(
+        &self,
+        mut payload: TelemetryPayload,
+    ) -> Result<(DeviceRecord, OverallHealthSummary), String> {
+        let mac = normalize_mac(&payload.mac_address);
+        if mac.len() != 17 {
+            return Err("MAC Address agent tidak valid".to_string());
+        }
+        payload.mac_address = mac.clone();
+
+        // Auto-discover agent devices that are not yet registered -> insert as Pending Adopt (adopted = 0)
+        let existing = self.get_device_by_mac(&mac).map_err(|e| e.to_string())?;
+        if existing.is_none() {
+            let id = Uuid::new_v4().to_string();
+            let now = Utc::now();
+            let auto_type = if payload.battery_diag.as_ref().map(|b| b.present).unwrap_or(false) {
+                DeviceType::Laptop
+            } else {
+                DeviceType::Pc
+            };
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO devices (
+                    id, mac_address, static_ip, last_reported_ip, operator_name, department,
+                    location, device_type, network_block, notes, adopted, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11)",
+                params![
+                    id,
+                    mac,
+                    payload.reported_ip.trim(),
+                    payload.reported_ip.trim(),
+                    format!("Agent Baru ({})", payload.specs.hostname),
+                    "Belum Ditetapkan",
+                    "-",
+                    auto_type.as_str(),
+                    payload.subnet_cidr.trim(),
+                    "Terdeteksi otomatis oleh DiagNode Agent — menunggu Adopt",
+                    now.to_rfc3339()
+                ],
+            )
+            .map_err(|e| format!("Gagal auto-discover perangkat baru: {e}"))?;
+        }
+
+        let health = evaluate_overall_health(&payload);
+        let telemetry_json = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
+        let health_json = serde_json::to_string(&health).map_err(|e| e.to_string())?;
+        let ts = payload.timestamp.to_rfc3339();
+
+        let gpu_temp = payload
+            .gpu_diags
+            .iter()
+            .map(|g| g.temperature_c)
+            .fold(0.0_f32, f32::max);
+
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE devices SET
+                last_reported_ip = ?1,
+                last_seen = ?2,
+                latest_telemetry_json = ?3,
+                latest_health_json = ?4
+             WHERE mac_address = ?5",
+            params![payload.reported_ip, ts, telemetry_json, health_json, mac],
+        )
+        .map_err(|e| format!("Gagal menyimpan telemetry: {e}"))?;
+
+        conn.execute(
+            "INSERT INTO telemetry_history (
+                device_mac, timestamp, overall_score, cpu_temp_c, cpu_usage_pct,
+                memory_usage_pct, gpu_temp_c, power_health, storage_health
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                mac,
+                ts,
+                health.score as i64,
+                payload.cpu_diag.temperature_c as f64,
+                payload.cpu_diag.usage_percent as f64,
+                payload.memory_diag.usage_percent as f64,
+                gpu_temp as f64,
+                health.component_scores.power as i64,
+                health.component_scores.storage as i64
+            ],
+        )
+        .map_err(|e| format!("Gagal menyimpan histori telemetry: {e}"))?;
+
+        // Retain last 200 history points per device to keep SQLite compact
+        let _ = conn.execute(
+            "DELETE FROM telemetry_history WHERE device_mac = ?1 AND id NOT IN (
+                SELECT id FROM telemetry_history WHERE device_mac = ?1 ORDER BY timestamp DESC LIMIT 200
+            )",
+            params![mac],
+        );
+
+        drop(conn);
+
+        // Record structured Agent hardware & software diagnostic activity logs
+        let level = if health.score < 30 {
+            "ERROR"
+        } else if health.score < 80 {
+            "WARN"
+        } else {
+            "INFO"
+        };
+        let _ = self.append_device_log(
+            &mac,
+            level,
+            "AGENT",
+            &format!(
+                "Heartbeat diterima dari IP {} — Skor Kesehatan {}% ({})",
+                payload.reported_ip, health.score, health.label
+            ),
+        );
+        let _ = self.append_device_log(
+            &mac,
+            if payload.cpu_diag.temperature_c >= 80.0 || payload.power_diag.health_score < 60 {
+                "WARN"
+            } else {
+                "INFO"
+            },
+            "HARDWARE",
+            &format!(
+                "Cek Hardware: CPU {:.1}°C ({:.0}%), RAM {:.0}% (MemTest: {}, {} err), PSU {} (12V={:.2}V), Storage {} disk / {} partisi, Mobo {} ({} PnP err)",
+                payload.cpu_diag.temperature_c,
+                payload.cpu_diag.usage_percent,
+                payload.memory_diag.usage_percent,
+                payload.memory_diag.memtest_status,
+                payload.memory_diag.memtest_errors,
+                payload.power_diag.psu_status,
+                payload.power_diag.voltage_12v,
+                payload.storage_diags.len(),
+                payload.active_partitions.len(),
+                payload.mobo_diag.auto_check_status,
+                payload.mobo_diag.pnp_error_count
+            ),
+        );
+        let net_msg = if let Some(n) = &payload.network_diag {
+            format!(
+                "Cek Software & Jaringan: OS {} {} (Uptime {} mnt), {} {} ({}), Driver {}",
+                payload.specs.os_name,
+                payload.specs.os_version,
+                payload.specs.uptime_secs / 60,
+                n.connection_type,
+                n.speed_label,
+                if n.connection_type == "WiFi" { &n.wifi_standard } else { &n.adapter_name },
+                n.driver_version
+            )
+        } else {
+            format!(
+                "Cek Software: OS {} {} (Uptime {} mnt), Hostname {}",
+                payload.specs.os_name,
+                payload.specs.os_version,
+                payload.specs.uptime_secs / 60,
+                payload.specs.hostname
+            )
+        };
+        let _ = self.append_device_log(&mac, "INFO", "SOFTWARE", &net_msg);
+
+        let updated = self
+            .get_device_by_mac(&mac)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Perangkat tidak ditemukan".to_string())?;
+
+        Ok((updated, health))
+    }
+
+    pub fn append_device_log(
+        &self,
+        mac_raw: &str,
+        level: &str,
+        category: &str,
+        message: &str,
+    ) -> rusqlite::Result<()> {
+        let mac = normalize_mac(mac_raw);
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO device_logs (device_mac, timestamp, level, category, message)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![mac, now, level, category, message],
+        )?;
+        let _ = conn.execute(
+            "DELETE FROM device_logs WHERE device_mac = ?1 AND id NOT IN (
+                SELECT id FROM device_logs WHERE device_mac = ?1 ORDER BY id DESC LIMIT 150
+            )",
+            params![mac],
+        );
+        Ok(())
+    }
+
+    pub fn get_device_logs(
+        &self,
+        mac_raw: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<DeviceLogEntry>> {
+        let mac = normalize_mac(mac_raw);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, device_mac, timestamp, level, category, message
+             FROM device_logs
+             WHERE device_mac = ?1
+             ORDER BY id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![mac, limit as i64], |row| {
+            let ts_str: String = row.get(2)?;
+            let timestamp = DateTime::parse_from_rfc3339(&ts_str)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            Ok(DeviceLogEntry {
+                id: row.get(0)?,
+                device_mac: row.get(1)?,
+                timestamp,
+                level: row.get(3)?,
+                category: row.get(4)?,
+                message: row.get(5)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn get_device_by_mac(&self, mac_raw: &str) -> rusqlite::Result<Option<DeviceRecord>> {
+        let mac = normalize_mac(mac_raw);
+        let networks = self.list_networks()?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, mac_address, static_ip, last_reported_ip, operator_name, department,
+                    location, device_type, network_block, notes, adopted, last_seen, created_at,
+                    latest_telemetry_json, latest_health_json
+             FROM devices WHERE mac_address = ?1",
+        )?;
+        stmt.query_row(params![mac], |row| Self::map_device_row(row, &networks))
+            .optional()
+    }
+
+    pub fn list_devices(&self) -> rusqlite::Result<Vec<DeviceRecord>> {
+        let networks = self.list_networks()?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, mac_address, static_ip, last_reported_ip, operator_name, department,
+                    location, device_type, network_block, notes, adopted, last_seen, created_at,
+                    latest_telemetry_json, latest_health_json
+             FROM devices ORDER BY adopted ASC, department ASC, operator_name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| Self::map_device_row(row, &networks))?;
+        rows.collect()
+    }
+
+    pub fn get_device_history(
+        &self,
+        mac_raw: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<TelemetryHistoryPoint>> {
+        let mac = normalize_mac(mac_raw);
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT timestamp, overall_score, cpu_temp_c, cpu_usage_pct,
+                    memory_usage_pct, gpu_temp_c, power_health, storage_health
+             FROM telemetry_history
+             WHERE device_mac = ?1
+             ORDER BY timestamp DESC
+             LIMIT ?2",
+        )?;
+        let mut points: Vec<TelemetryHistoryPoint> = stmt
+            .query_map(params![mac, limit as i64], |row| {
+                let ts_str: String = row.get(0)?;
+                let timestamp = DateTime::parse_from_rfc3339(&ts_str)
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                Ok(TelemetryHistoryPoint {
+                    timestamp,
+                    overall_score: row.get::<_, i64>(1)? as u8,
+                    cpu_temp_c: row.get::<_, f64>(2)? as f32,
+                    cpu_usage_pct: row.get::<_, f64>(3)? as f32,
+                    memory_usage_pct: row.get::<_, f64>(4)? as f32,
+                    gpu_temp_c: row.get::<_, f64>(5)? as f32,
+                    power_health: row.get::<_, i64>(6)? as u8,
+                    storage_health: row.get::<_, i64>(7)? as u8,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        points.reverse();
+        Ok(points)
+    }
+
+    pub fn compute_stats(&self) -> rusqlite::Result<DashboardStats> {
+        let devices = self.list_devices()?;
+        let total_devices = devices.len();
+        let online_devices = devices.iter().filter(|d| d.online).count();
+        let offline_devices = total_devices.saturating_sub(online_devices);
+
+        let mut high = 0usize;
+        let mut medium = 0usize;
+        let mut low = 0usize;
+        let mut emergency = 0usize;
+        let mut pending = 0usize;
+        let mut score_sum = 0.0_f32;
+        let mut score_cnt = 0usize;
+        let mut temp_sum = 0.0_f32;
+        let mut temp_cnt = 0usize;
+        let mut ip_mismatch_count = 0usize;
+
+        for d in &devices {
+            if d.ip_mismatch {
+                ip_mismatch_count += 1;
+            }
+            if let Some(h) = &d.overall_health {
+                score_sum += h.score as f32;
+                score_cnt += 1;
+                match h.category {
+                    HealthCategory::HighPerformance => high += 1,
+                    HealthCategory::MediumPerformance => medium += 1,
+                    HealthCategory::LowPerformance => low += 1,
+                    HealthCategory::Emergency => emergency += 1,
+                }
+            } else {
+                pending += 1;
+            }
+            if let Some(t) = &d.latest_telemetry {
+                temp_sum += t.cpu_diag.temperature_c;
+                temp_cnt += 1;
+            }
+        }
+
+        Ok(DashboardStats {
+            total_devices,
+            online_devices,
+            offline_devices,
+            high_performance_count: high,
+            medium_performance_count: medium,
+            low_performance_count: low,
+            emergency_count: emergency,
+            unregistered_or_pending: pending,
+            average_health_score: if score_cnt > 0 {
+                (score_sum / score_cnt as f32 * 10.0).round() / 10.0
+            } else {
+                0.0
+            },
+            average_cpu_temp: if temp_cnt > 0 {
+                (temp_sum / temp_cnt as f32 * 10.0).round() / 10.0
+            } else {
+                0.0
+            },
+            ip_mismatch_count,
+        })
+    }
+
+    pub fn generate_mikrotik_leases(&self) -> rusqlite::Result<String> {
+        let devices = self.list_devices()?;
+        let networks = self.list_networks()?;
+        let default_server = networks
+            .first()
+            .map(|n| n.mikrotik_dhcp_server.as_str())
+            .unwrap_or("dhcp1");
+
+        let mut script = String::from(
+            "# ==========================================================\n\
+             # DiagNode — MikroTik RouterOS Static DHCP Lease Script\n\
+             # Copy & paste ke Terminal WinBox / SSH MikroTik\n\
+             # ==========================================================\n\
+             /ip dhcp-server lease\n",
+        );
+
+        for d in &devices {
+            let dhcp_server = networks
+                .iter()
+                .find(|n| n.cidr == d.network_block)
+                .map(|n| n.mikrotik_dhcp_server.as_str())
+                .unwrap_or(default_server);
+            let comment = format!(
+                "{} | {} | {} ({})",
+                d.operator_name,
+                d.department,
+                d.location,
+                d.device_type.as_str().to_uppercase()
+            )
+            .replace('"', "'");
+
+            script.push_str(&format!(
+                "add address={} mac-address={} server={} comment=\"{}\"\n",
+                d.static_ip, d.mac_address, dhcp_server, comment
+            ));
+        }
+        Ok(script)
+    }
+
+    fn map_device_row(
+        row: &rusqlite::Row<'_>,
+        networks: &[NetworkConfig],
+    ) -> rusqlite::Result<DeviceRecord> {
+        let id: String = row.get(0)?;
+        let mac_address: String = row.get(1)?;
+        let static_ip: String = row.get(2)?;
+        let last_reported_ip: Option<String> = row.get(3)?;
+        let operator_name: String = row.get(4)?;
+        let department: String = row.get(5)?;
+        let location: String = row.get(6)?;
+        let device_type_str: String = row.get(7)?;
+        let network_block: String = row.get(8)?;
+        let notes: String = row.get(9)?;
+        let adopted_i: i64 = row.get(10)?;
+        let last_seen_str: Option<String> = row.get(11)?;
+        let created_at_str: String = row.get(12)?;
+        let telemetry_json: Option<String> = row.get(13)?;
+        let health_json: Option<String> = row.get(14)?;
+
+        let last_seen = last_seen_str.and_then(|s| {
+            DateTime::parse_from_rfc3339(&s)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc))
+        });
+        let created_at = DateTime::parse_from_rfc3339(&created_at_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+
+        // Consider device ON (Hidup) if telemetry received within last 60 seconds
+        let online = last_seen
+            .map(|ts| Utc::now() - ts < Duration::seconds(60))
+            .unwrap_or(false);
+
+        let ip_to_check = last_reported_ip.as_deref().unwrap_or(&static_ip);
+        let ip_mismatch = last_reported_ip
+            .as_deref()
+            .map(|rep| !rep.is_empty() && rep != static_ip)
+            .unwrap_or(false);
+
+        let in_allowed_subnet = if networks.is_empty() {
+            ip_in_cidr(ip_to_check, &network_block)
+        } else {
+            networks.iter().any(|n| ip_in_cidr(ip_to_check, &n.cidr))
+                || ip_in_cidr(ip_to_check, &network_block)
+        };
+
+        let latest_telemetry: Option<TelemetryPayload> =
+            telemetry_json.and_then(|s| serde_json::from_str(&s).ok());
+        let overall_health: Option<OverallHealthSummary> =
+            health_json.and_then(|s| serde_json::from_str(&s).ok());
+
+        Ok(DeviceRecord {
+            id,
+            mac_address,
+            static_ip,
+            last_reported_ip,
+            ip_mismatch,
+            in_allowed_subnet,
+            operator_name,
+            department,
+            location,
+            device_type: DeviceType::from_str_lossy(&device_type_str),
+            network_block,
+            notes,
+            adopted: adopted_i != 0,
+            online,
+            last_seen,
+            created_at,
+            overall_health,
+            latest_telemetry,
+        })
+    }
+
+    // ========================================================================
+    // Authentication & User Management (Admin / Teknisi)
+    // ========================================================================
+
+    fn hash_password(password: &str) -> Result<String, String> {
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .map(|h| h.to_string())
+            .map_err(|e| format!("Gagal melakukan hash password: {e}"))
+    }
+
+    fn verify_password(password: &str, hash: &str) -> bool {
+        let Ok(parsed) = PasswordHash::new(hash) else {
+            return false;
+        };
+        Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok()
+    }
+
+    pub fn ensure_default_admin(&self) -> Result<bool, String> {
+        let count: i64 = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))
+                .map_err(|e| e.to_string())?
+        };
+        if count == 0 {
+            self.create_user(&CreateUserRequest {
+                username: "admin".to_string(),
+                full_name: "Administrator Instansi".to_string(),
+                password: "Admin@123".to_string(),
+                role: UserRole::Admin,
+            })?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn authenticate(&self, username: &str, password: &str) -> Result<LoginResponse, String> {
+        let uname = username.trim().to_ascii_lowercase();
+        let row_opt: Option<(String, String, String, String, String, i64, String, Option<String>)> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT id, username, full_name, password_hash, role, active, created_at, last_login
+                 FROM users WHERE LOWER(username) = ?1",
+                params![uname],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        };
+
+        let Some((id, db_username, full_name, hash, role_str, active_i, created_str, _)) = row_opt else {
+            return Err("Username atau password salah".to_string());
+        };
+
+        if active_i == 0 {
+            return Err("Akun ini sedang dinonaktifkan. Hubungi Admin.".to_string());
+        }
+
+        if !Self::verify_password(password, &hash) {
+            return Err("Username atau password salah".to_string());
+        }
+
+        let now = Utc::now();
+        let expires = now + Duration::hours(24);
+        let token = format!("{}-{}", Uuid::new_v4(), Uuid::new_v4());
+
+        {
+            let conn = self.conn.lock().unwrap();
+            let _ = conn.execute(
+                "DELETE FROM sessions WHERE expires_at < ?1",
+                params![now.to_rfc3339()],
+            );
+            conn.execute(
+                "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)",
+                params![token, id, now.to_rfc3339(), expires.to_rfc3339()],
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = conn.execute(
+                "UPDATE users SET last_login = ?1 WHERE id = ?2",
+                params![now.to_rfc3339(), id],
+            );
+        }
+
+        let created_at = DateTime::parse_from_rfc3339(&created_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or(now);
+
+        Ok(LoginResponse {
+            token,
+            user: UserInfo {
+                id,
+                username: db_username,
+                full_name,
+                role: UserRole::from_str_lossy(&role_str),
+                active: true,
+                created_at,
+                last_login: Some(now),
+            },
+        })
+    }
+
+    pub fn validate_token(&self, token: &str) -> Option<UserInfo> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT u.id, u.username, u.full_name, u.role, u.active, u.created_at, u.last_login
+             FROM sessions s
+             JOIN users u ON u.id = s.user_id
+             WHERE s.token = ?1 AND s.expires_at > ?2 AND u.active = 1",
+            params![token.trim(), now],
+            Self::map_user_row,
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub fn logout(&self, token: &str) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute("DELETE FROM sessions WHERE token = ?1", params![token.trim()]);
+    }
+
+    pub fn list_users(&self) -> rusqlite::Result<Vec<UserInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, username, full_name, role, active, created_at, last_login
+             FROM users ORDER BY role ASC, full_name ASC",
+        )?;
+        let rows = stmt.query_map([], Self::map_user_row)?;
+        rows.collect()
+    }
+
+    pub fn get_user_by_id(&self, id: &str) -> rusqlite::Result<Option<UserInfo>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, username, full_name, role, active, created_at, last_login
+             FROM users WHERE id = ?1",
+        )?;
+        stmt.query_row(params![id], Self::map_user_row).optional()
+    }
+
+    pub fn create_user(&self, req: &CreateUserRequest) -> Result<UserInfo, String> {
+        let username = req.username.trim().to_ascii_lowercase();
+        let full_name = req.full_name.trim();
+        if username.len() < 3 {
+            return Err("Username minimal 3 karakter".to_string());
+        }
+        if username.contains(' ') {
+            return Err("Username tidak boleh mengandung spasi".to_string());
+        }
+        if full_name.is_empty() {
+            return Err("Nama lengkap wajib diisi".to_string());
+        }
+        if req.password.len() < 6 {
+            return Err("Password minimal 6 karakter".to_string());
+        }
+
+        let hash = Self::hash_password(&req.password)?;
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now();
+
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO users (id, username, full_name, password_hash, role, active, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+                params![id, username, full_name, hash, req.role.as_str(), now.to_rfc3339()],
+            )
+            .map_err(|e| format!("Gagal menambah user (username mungkin sudah digunakan): {e}"))?;
+        }
+
+        self.get_user_by_id(&id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "User tidak ditemukan setelah dibuat".to_string())
+    }
+
+    pub fn update_user(&self, id: &str, req: &UpdateUserRequest) -> Result<UserInfo, String> {
+        let existing = self
+            .get_user_by_id(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "User tidak ditemukan".to_string())?;
+
+        let full_name = req
+            .full_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.full_name);
+        let role = req.role.as_ref().unwrap_or(&existing.role);
+        let active = req.active.unwrap_or(existing.active);
+
+        // Prevent demoting or deactivating the last active admin
+        if existing.role == UserRole::Admin && (role != &UserRole::Admin || !active) {
+            let active_admins: i64 = {
+                let conn = self.conn.lock().unwrap();
+                conn.query_row(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND active = 1 AND id != ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?
+            };
+            if active_admins == 0 {
+                return Err("Tidak dapat menonaktifkan/mengubah role Admin terakhir yang aktif.".to_string());
+            }
+        }
+
+        let new_hash = match req.password.as_deref().map(str::trim) {
+            Some(pw) if !pw.is_empty() => {
+                if pw.len() < 6 {
+                    return Err("Password baru minimal 6 karakter".to_string());
+                }
+                Some(Self::hash_password(pw)?)
+            }
+            _ => None,
+        };
+
+        {
+            let conn = self.conn.lock().unwrap();
+            if let Some(hash) = new_hash {
+                conn.execute(
+                    "UPDATE users SET full_name = ?1, role = ?2, active = ?3, password_hash = ?4 WHERE id = ?5",
+                    params![full_name, role.as_str(), if active { 1 } else { 0 }, hash, id],
+                )
+                .map_err(|e| e.to_string())?;
+            } else {
+                conn.execute(
+                    "UPDATE users SET full_name = ?1, role = ?2, active = ?3 WHERE id = ?4",
+                    params![full_name, role.as_str(), if active { 1 } else { 0 }, id],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            if !active {
+                let _ = conn.execute("DELETE FROM sessions WHERE user_id = ?1", params![id]);
+            }
+        }
+
+        self.get_user_by_id(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "User tidak ditemukan".to_string())
+    }
+
+    pub fn delete_user(&self, id: &str, current_user_id: &str) -> Result<(), String> {
+        if id == current_user_id {
+            return Err("Anda tidak dapat menghapus akun Anda sendiri.".to_string());
+        }
+        let target = self
+            .get_user_by_id(id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "User tidak ditemukan".to_string())?;
+
+        if target.role == UserRole::Admin {
+            let other_admins: i64 = {
+                let conn = self.conn.lock().unwrap();
+                conn.query_row(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND id != ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| e.to_string())?
+            };
+            if other_admins == 0 {
+                return Err("Tidak dapat menghapus Admin terakhir.".to_string());
+            }
+        }
+
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM users WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn map_user_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<UserInfo> {
+        let id: String = row.get(0)?;
+        let username: String = row.get(1)?;
+        let full_name: String = row.get(2)?;
+        let role_str: String = row.get(3)?;
+        let active_i: i64 = row.get(4)?;
+        let created_str: String = row.get(5)?;
+        let last_login_str: Option<String> = row.get(6)?;
+
+        let created_at = DateTime::parse_from_rfc3339(&created_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let last_login = last_login_str.and_then(|s| {
+            DateTime::parse_from_rfc3339(&s)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc))
+        });
+
+        Ok(UserInfo {
+            id,
+            username,
+            full_name,
+            role: UserRole::from_str_lossy(&role_str),
+            active: active_i != 0,
+            created_at,
+            last_login,
+        })
+    }
+}

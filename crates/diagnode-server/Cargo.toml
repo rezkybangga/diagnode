@@ -1,0 +1,21 @@
+[package]
+name = "diagnode-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+diagnode-shared = { path = "../diagnode-shared" }
+axum = { version = "0.7", features = ["macros"] }
+tokio.workspace = true
+tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.5", features = ["fs", "cors", "trace"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+futures-util = "0.3"
+argon2 = "0.5"
+rand_core = { version = "0.6", features = ["getrandom"] }

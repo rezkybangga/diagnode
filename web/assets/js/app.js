@@ -1,0 +1,2311 @@
+/* ==========================================================================
+   DiagNode — Real-time Hardware Monitoring & Diagnostics Frontend (NobleUI Light)
+   ========================================================================== */
+
+const state = {
+  token: localStorage.getItem('diagnode_token') || null,
+  user: null,
+  users: [],
+  view: 'dashboard',
+  selectedMac: null,
+  devices: [],
+  stats: null,
+  networks: [],
+  sites: [],
+  mikrotikScript: '',
+  searchQuery: '',
+  filterCategory: 'all',
+  filterType: 'all',
+  filterDept: 'all',
+  filterOnline: 'all',
+  charts: {},
+  sse: null,
+  pollTimer: null,
+  logMac: null,
+  autoPingTimer: null,
+  logRefreshTimer: null,
+  pingLines: [],
+};
+
+function isAdmin() {
+  return state.user?.role === 'admin';
+}
+
+// -------------------- Utilities --------------------
+function esc(str) {
+  if (str === null || str === undefined) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function showToast(msg, type = 'info') {
+  const container = document.getElementById('toastContainer');
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  container.appendChild(el);
+  setTimeout(() => el.remove(), 4000);
+}
+
+function destroyCharts() {
+  Object.values(state.charts).forEach((c) => {
+    try { c.destroy(); } catch (_) {}
+  });
+  state.charts = {};
+}
+
+function healthBadge(health) {
+  if (!health) return '<span class="badge badge-neutral">Menunggu Agent</span>';
+  const map = {
+    high_performance: ['badge-high', 'High Performance (Aman)'],
+    medium_performance: ['badge-medium', 'Medium Performance'],
+    low_performance: ['badge-low', 'Low Performance'],
+    emergency: ['badge-emergency', 'DARURAT'],
+  };
+  const [cls, label] = map[health.category] || ['badge-neutral', health.label];
+  return `<span class="badge ${cls}">${health.score}% &bull; ${label}</span>`;
+}
+
+function scoreColorClass(score) {
+  if (score >= 80) return 'bg-high';
+  if (score >= 50) return 'bg-medium';
+  if (score >= 30) return 'bg-low';
+  return 'bg-crit';
+}
+
+function scoreHex(score) {
+  if (score >= 80) return '#05a34a';
+  if (score >= 50) return '#fbbc06';
+  if (score >= 30) return '#f97316';
+  return '#ff3366';
+}
+
+function powerStatusBadge(online, large = false) {
+  const sz = large ? ' lg' : '';
+  return online
+    ? `<span class="power-badge on${sz}" title="Perangkat sedang nyala / aktif"><span class="power-dot"></span> UP</span>`
+    : `<span class="power-badge off${sz}" title="Perangkat non-aktif (sleep / shutdown)"><span class="power-dot"></span> DOWN</span>`;
+}
+
+function siteOptionsHtml(selected = '') {
+  const names = state.sites.map((s) => s.name);
+  const opts = state.sites
+    .map(
+      (s) =>
+        `<option value="${esc(s.name)}" ${selected === s.name ? 'selected' : ''}>[${esc(s.category)}] ${esc(s.name)}</option>`
+    )
+    .join('');
+  const extra =
+    selected && !names.includes(selected) && selected !== 'Belum Ditetapkan'
+      ? `<option value="${esc(selected)}" selected>${esc(selected)}</option>`
+      : '';
+  return `<option value="" disabled ${!selected || selected === 'Belum Ditetapkan' ? 'selected' : ''}>-- Pilih Site / Group --</option>${opts}${extra}`;
+}
+
+function usageColorClass(pct) {
+  if (pct >= 85) return 'bg-crit';
+  if (pct >= 70) return 'bg-medium';
+  return 'bg-high';
+}
+
+function statusPill(text) {
+  const t = (text || '').toLowerCase();
+  if (t.includes('pass') || t.includes('normal') || t.includes('healthy')) {
+    return `<span class="badge badge-high">${esc(text)}</span>`;
+  }
+  if (t.includes('fail') || t.includes('krit') || t.includes('critical') || t.includes('drop') || t.includes('overheat')) {
+    return `<span class="badge badge-emergency">${esc(text)}</span>`;
+  }
+  return `<span class="badge badge-medium">${esc(text)}</span>`;
+}
+
+function formatTimeAgo(iso) {
+  if (!iso) return 'Belum pernah';
+  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (diffSec < 60) return `${diffSec} dtk lalu`;
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} mnt lalu`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} jam lalu`;
+  return new Date(iso).toLocaleString('id-ID');
+}
+
+function formatUptime(secs) {
+  if (!secs) return '-';
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  return d > 0 ? `${d}h ${h}j ${m}m` : `${h} jam ${m} mnt`;
+}
+
+// -------------------- API Calls & Auth --------------------
+function authHeaders(extra = {}) {
+  const h = { ...extra };
+  if (state.token) h['Authorization'] = `Bearer ${state.token}`;
+  return h;
+}
+
+async function fetchJSON(url, opts = {}) {
+  const res = await fetch(url, {
+    ...opts,
+    headers: authHeaders(opts.headers || {}),
+  });
+  if (res.status === 401 && url !== '/api/auth/login') {
+    forceLogout('Sesi berakhir. Silakan login kembali.');
+    throw new Error('Unauthorized');
+  }
+  if (!res.ok) {
+    let errText = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data.error) errText = data.error;
+    } catch (_) {}
+    throw new Error(errText);
+  }
+  return res.json();
+}
+
+function showLoginScreen(errorMsg = '') {
+  if (state.sse) {
+    state.sse.close();
+    state.sse = null;
+  }
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+  document.getElementById('mainApp')?.classList.add('hidden');
+  document.getElementById('loginScreen')?.classList.remove('hidden');
+  const errEl = document.getElementById('loginError');
+  if (errEl) {
+    errEl.textContent = errorMsg;
+    errEl.classList.toggle('hidden', !errorMsg);
+  }
+  if (window.feather) feather.replace();
+}
+
+function showMainApp() {
+  document.getElementById('loginScreen')?.classList.add('hidden');
+  document.getElementById('mainApp')?.classList.remove('hidden');
+
+  // Update navbar user info & role-based menu
+  const u = state.user;
+  if (u) {
+    const initials = u.full_name
+      .split(' ')
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((s) => s[0].toUpperCase())
+      .join('') || 'US';
+    document.getElementById('userAvatar').textContent = initials;
+    document.getElementById('userFullName').textContent = u.full_name;
+    document.getElementById('userRoleLabel').textContent =
+      u.role === 'admin' ? 'Admin' : 'Teknisi';
+    document.getElementById('navUsersItem')?.classList.toggle('hidden', !isAdmin());
+  }
+  if (window.feather) feather.replace();
+}
+
+function forceLogout(reason = '') {
+  state.token = null;
+  state.user = null;
+  localStorage.removeItem('diagnode_token');
+  showLoginScreen(reason);
+}
+
+async function submitLogin(e) {
+  e.preventDefault();
+  const btn = document.getElementById('loginBtn');
+  const errEl = document.getElementById('loginError');
+  errEl.classList.add('hidden');
+  btn.disabled = true;
+
+  try {
+    const data = await fetchJSON('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: document.getElementById('loginUsername').value.trim(),
+        password: document.getElementById('loginPassword').value,
+      }),
+    });
+    state.token = data.token;
+    state.user = data.user;
+    localStorage.setItem('diagnode_token', data.token);
+    document.getElementById('loginPassword').value = '';
+    showMainApp();
+    await startAuthenticatedSession();
+    showToast(`Selamat datang, ${data.user.full_name}!`, 'success');
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function handleLogout() {
+  try {
+    if (state.token) {
+      await fetch('/api/auth/logout', { method: 'POST', headers: authHeaders() });
+    }
+  } catch (_) {}
+  forceLogout('');
+  showToast('Anda telah keluar dari aplikasi', 'info');
+}
+
+async function startAuthenticatedSession() {
+  await refreshAll(true, true);
+  connectSSE();
+  if (state.pollTimer) clearInterval(state.pollTimer);
+  state.pollTimer = setInterval(() => refreshAll(true, false), 10000);
+}
+
+function isFormViewOrTyping() {
+  if (['sites', 'register', 'network', 'users', 'agent'].includes(state.view)) return true;
+  const active = document.activeElement;
+  const content = document.getElementById('appContent');
+  if (active && content && content.contains(active)) {
+    const tag = active.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  }
+  return false;
+}
+
+async function refreshAll(silent = false, forceRender = false) {
+  if (!state.token) return;
+  try {
+    const reqs = [
+      fetchJSON('/api/stats'),
+      fetchJSON('/api/devices'),
+      fetchJSON('/api/networks'),
+      fetchJSON('/api/sites'),
+    ];
+    if (isAdmin()) reqs.push(fetchJSON('/api/users'));
+    const [stats, devices, networks, sites, users] = await Promise.all(reqs);
+    state.stats = stats;
+    state.devices = devices;
+    state.networks = networks;
+    state.sites = sites || [];
+    if (users) state.users = users;
+
+    const alertCount = (stats.emergency_count || 0) + (stats.low_performance_count || 0);
+    const badge = document.getElementById('sidebarAlertBadge');
+    const bellDot = document.getElementById('bellDot');
+    if (badge) badge.textContent = alertCount;
+    if (bellDot) bellDot.classList.toggle('hidden', alertCount === 0);
+
+    // Jangan timpa DOM form saat user sedang mengetik di halaman Site/Group, Blok IP, Registrasi, atau User
+    if (forceRender || !silent || !isFormViewOrTyping()) {
+      renderCurrentView();
+    }
+    if (!silent) showToast('Data telemetry diperbarui', 'success');
+  } catch (err) {
+    if (!silent && err.message !== 'Unauthorized') {
+      showToast(`Gagal memuat data: ${err.message}`, 'error');
+    }
+  }
+}
+
+function connectSSE() {
+  if (!state.token) return;
+  if (state.sse) state.sse.close();
+  const pill = document.getElementById('livePill');
+  const text = document.getElementById('liveText');
+
+  const es = new EventSource(`/api/events?token=${encodeURIComponent(state.token)}`);
+  es.onopen = () => {
+    pill.classList.remove('disconnected');
+    text.textContent = 'Live Real-time';
+  };
+  es.onmessage = (ev) => {
+    try {
+      const evt = JSON.parse(ev.data);
+      if (evt.type === 'telemetry') {
+        showToast(`Telemetry masuk dari ${evt.mac} (Skor ${evt.score}%)`, 'info');
+      }
+    } catch (_) {}
+    refreshAll(true);
+  };
+  es.onerror = () => {
+    pill.classList.add('disconnected');
+    text.textContent = 'Reconnecting...';
+  };
+  state.sse = es;
+}
+
+// -------------------- Navigation --------------------
+function navigate(view, mac = null) {
+  state.view = view;
+  state.selectedMac = mac;
+  document.querySelectorAll('.sidebar .nav-link').forEach((el) => {
+    const target = el.getAttribute('data-view');
+    el.classList.toggle('active', target === view || (view === 'detail' && target === 'devices'));
+  });
+  document.getElementById('sidebar').classList.remove('open');
+  renderCurrentView();
+}
+
+function handleGlobalSearch(val) {
+  state.searchQuery = val.trim().toLowerCase();
+  if (state.view === 'dashboard' || state.view === 'devices' || state.view === 'alerts') {
+    renderCurrentView();
+  }
+}
+
+function filteredDevices(extraOnlyAlerts = false) {
+  return state.devices.filter((d) => {
+    if (extraOnlyAlerts) {
+      const cat = d.overall_health?.category;
+      if (cat !== 'emergency' && cat !== 'low_performance') return false;
+    }
+    if (state.filterCategory !== 'all' && !extraOnlyAlerts) {
+      if ((d.overall_health?.category || 'pending') !== state.filterCategory) return false;
+    }
+    if (state.filterType !== 'all' && d.device_type !== state.filterType) return false;
+    if (state.filterDept !== 'all' && d.department !== state.filterDept) return false;
+    if (state.filterOnline === 'on' && !d.online) return false;
+    if (state.filterOnline === 'off' && d.online) return false;
+    if (state.searchQuery) {
+      const hay = [
+        d.operator_name,
+        d.mac_address,
+        d.static_ip,
+        d.last_reported_ip,
+        d.department,
+        d.location,
+        d.latest_telemetry?.specs?.hostname,
+      ]
+        .join(' ')
+        .toLowerCase();
+      if (!hay.includes(state.searchQuery)) return false;
+    }
+    return true;
+  });
+}
+
+function renderCurrentView() {
+  destroyCharts();
+  const root = document.getElementById('appContent');
+  if (state.view === 'dashboard') renderDashboard(root);
+  else if (state.view === 'devices') renderDevices(root);
+  else if (state.view === 'detail') renderDeviceDetail(root);
+  else if (state.view === 'register') renderRegister(root);
+  else if (state.view === 'sites') renderSites(root);
+  else if (state.view === 'network') renderNetwork(root);
+  else if (state.view === 'alerts') renderAlerts(root);
+  else if (state.view === 'agent') renderAgentGuide(root);
+  else if (state.view === 'users') renderUsers(root);
+
+  if (window.feather) feather.replace();
+}
+
+// -------------------- View: Dashboard --------------------
+function renderDashboard(root) {
+  const s = state.stats || {
+    total_devices: 0,
+    online_devices: 0,
+    offline_devices: 0,
+    high_performance_count: 0,
+    medium_performance_count: 0,
+    low_performance_count: 0,
+    emergency_count: 0,
+    average_health_score: 0,
+    average_cpu_temp: 0,
+    ip_mismatch_count: 0,
+  };
+  const list = filteredDevices();
+
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h3 class="page-title">Dashboard Pemantauan Hardware Instansi</h3>
+        <p class="page-subtitle">Status real-time kondisi PC &amp; Laptop dalam blok jaringan LAN terdaftar</p>
+      </div>
+      <div class="header-actions">
+        <button class="btn btn-light" onclick="navigate('network')">
+          <i data-feather="terminal"></i> Script MikroTik
+        </button>
+        <button class="btn btn-primary" onclick="navigate('register')">
+          <i data-feather="plus"></i> Daftarkan Perangkat
+        </button>
+      </div>
+    </div>
+
+    <div class="grid-4">
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex" style="margin-bottom:8px;">
+            <span class="card-title">Total Perangkat</span>
+            <div class="kpi-icon-box primary"><i data-feather="monitor"></i></div>
+          </div>
+          <div class="kpi-value">${s.total_devices}</div>
+          <div class="kpi-meta">
+            <span class="power-badge on"><span class="power-dot"></span> ${s.online_devices} UP</span>
+            <span class="power-badge off"><span class="power-dot"></span> ${s.offline_devices} DOWN</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex" style="margin-bottom:8px;">
+            <span class="card-title">High Performance</span>
+            <div class="kpi-icon-box success"><i data-feather="check-circle"></i></div>
+          </div>
+          <div class="kpi-value" style="color:var(--success)">${s.high_performance_count}</div>
+          <div class="kpi-meta">Skor 80–100% &bull; Perangkat Aman</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex" style="margin-bottom:8px;">
+            <span class="card-title">Medium &amp; Low</span>
+            <div class="kpi-icon-box warning"><i data-feather="activity"></i></div>
+          </div>
+          <div class="kpi-value" style="color:var(--warning-dark)">${s.medium_performance_count + s.low_performance_count}</div>
+          <div class="kpi-meta">${s.medium_performance_count} Medium (50–79%) &bull; ${s.low_performance_count} Low (30–49%)</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex" style="margin-bottom:8px;">
+            <span class="card-title">Status Darurat</span>
+            <div class="kpi-icon-box danger"><i data-feather="alert-octagon"></i></div>
+          </div>
+          <div class="kpi-value" style="color:var(--danger)">${s.emergency_count}</div>
+          <div class="kpi-meta">Skor &lt; 30% &bull; Rata-rata Suhu ${s.average_cpu_temp}°C</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-12">
+      <div class="card col-7">
+        <div class="card-body">
+          <div class="card-header-flex">
+            <span class="card-title"><i data-feather="bar-chart-2"></i> Skor Kesehatan &amp; Suhu CPU per Perangkat</span>
+            <span class="badge badge-primary">Rata-rata Kesehatan: ${s.average_health_score}%</span>
+          </div>
+          <div id="fleetBarChart" style="min-height:285px;"></div>
+        </div>
+      </div>
+
+      <div class="card col-5">
+        <div class="card-body">
+          <div class="card-header-flex">
+            <span class="card-title"><i data-feather="pie-chart"></i> Distribusi Kesehatan Instansi</span>
+          </div>
+          <div id="healthDonutChart" style="min-height:285px;"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-body">
+        <div class="card-header-flex">
+          <span class="card-title"><i data-feather="list"></i> Daftar Monitoring Perangkat Real-time</span>
+          <button class="btn btn-outline-primary btn-sm" onclick="navigate('devices')">Lihat Semua &amp; Filter</button>
+        </div>
+        ${renderDeviceTableHtml(list)}
+      </div>
+    </div>
+  `;
+
+  initDashboardCharts(s);
+}
+
+function initDashboardCharts(stats) {
+  const barEl = document.getElementById('fleetBarChart');
+  const donutEl = document.getElementById('healthDonutChart');
+
+  if (barEl && window.ApexCharts) {
+    const sample = state.devices.slice(0, 12);
+    const labels = sample.map((d) => d.operator_name.split(',')[0].slice(0, 14));
+    const scores = sample.map((d) => d.overall_health?.score ?? 0);
+    const temps = sample.map((d) => Math.round(d.latest_telemetry?.cpu_diag?.temperature_c ?? 0));
+
+    state.charts.fleetBar = new ApexCharts(barEl, {
+      chart: { type: 'bar', height: 280, toolbar: { show: false }, fontFamily: 'Roboto, sans-serif' },
+      series: [
+        { name: 'Skor Kesehatan (%)', data: scores },
+        { name: 'Suhu CPU (°C)', data: temps },
+      ],
+      colors: ['#6571ff', '#ff3366'],
+      plotOptions: { bar: { borderRadius: 4, columnWidth: '48%' } },
+      dataLabels: { enabled: false },
+      xaxis: { categories: labels, labels: { style: { colors: '#7987a1', fontSize: '11px' } } },
+      yaxis: { max: 100, labels: { style: { colors: '#7987a1' } } },
+      grid: { borderColor: '#f1f3f5' },
+      legend: { position: 'top' },
+    });
+    state.charts.fleetBar.render();
+  }
+
+  if (donutEl && window.ApexCharts) {
+    state.charts.healthDonut = new ApexCharts(donutEl, {
+      chart: { type: 'donut', height: 280, fontFamily: 'Roboto, sans-serif' },
+      labels: ['High (80–100%)', 'Medium (50–79%)', 'Low (30–49%)', 'Darurat (<30%)'],
+      series: [
+        stats.high_performance_count,
+        stats.medium_performance_count,
+        stats.low_performance_count,
+        stats.emergency_count,
+      ],
+      colors: ['#05a34a', '#fbbc06', '#f97316', '#ff3366'],
+      legend: { position: 'bottom' },
+      plotOptions: {
+        pie: {
+          donut: {
+            size: '65%',
+            labels: {
+              show: true,
+              total: {
+                show: true,
+                label: 'Rata-rata',
+                formatter: () => `${stats.average_health_score}%`,
+              },
+            },
+          },
+        },
+      },
+    });
+    state.charts.healthDonut.render();
+  }
+}
+
+function renderDeviceTableHtml(list) {
+  if (!list.length) {
+    return `<p class="text-muted" style="padding:20px 0;text-align:center;">Tidak ada perangkat yang cocok dengan filter.</p>`;
+  }
+
+  const rows = list
+    .map((d) => {
+      const t = d.latest_telemetry;
+      const h = d.overall_health;
+      const cpuTemp = t ? `${t.cpu_diag.temperature_c.toFixed(1)}°C` : '-';
+      const psu = t ? statusPill(t.power_diag.psu_status) : '-';
+      const storageSummary =
+        t && t.storage_diags.length
+          ? (() => {
+              const minH = Math.min(...t.storage_diags.map((s) => s.health_percent));
+              const partCnt = (t.active_partitions || []).length;
+              return `<strong>${minH}%</strong><div class="text-muted" style="font-size:11.5px;">${t.storage_diags.length} disk${partCnt ? ` &bull; ${partCnt} partisi` : ''}</div>`;
+            })()
+          : '-';
+      const memStatus = t ? statusPill(t.memory_diag.memtest_status) : '-';
+      const batInfo =
+        d.device_type === 'laptop'
+          ? t?.battery_diag?.present
+            ? `${t.battery_diag.health_percent}% (${t.battery_diag.cycle_count} cyc)`
+            : 'N/A'
+          : '<span class="text-muted">AC Desktop</span>';
+
+      const netInfo = (() => {
+        const n = t?.network_diag;
+        if (!n) return '<span class="text-muted">-</span>';
+        if (n.connection_type === 'WiFi') {
+          const stdShort = n.wifi_standard || 'WiFi';
+          return `
+            <div>
+              <span class="badge badge-primary">WiFi</span>
+              <strong style="font-size:12px;margin-left:3px;">${n.link_speed_mbps} Mbps</strong>
+            </div>
+            <div class="text-muted" style="font-size:11px;margin-top:3px;">
+              ${esc(stdShort)}${n.wifi_signal_pct ? ` &bull; ${n.wifi_signal_pct}%` : ''}
+            </div>
+          `;
+        }
+        const speedBadge = n.is_gigabit_link
+          ? `<span class="badge badge-high">1 Gbps (Gigabit)</span>`
+          : `<span class="badge badge-medium">${n.link_speed_mbps || 100} Mbps</span>`;
+        const warnNote =
+          !n.is_gigabit_link && n.driver_supports_gigabit
+            ? `<div style="font-size:10.5px;color:var(--warning-dark);margin-top:2px;">Driver Gigabit (Link 100M)</div>`
+            : `<div class="text-muted" style="font-size:11px;margin-top:2px;">${n.driver_supports_gigabit ? 'Driver Gigabit' : 'Fast Ethernet'}</div>`;
+        return `
+          <div><span class="badge badge-neutral">LAN</span> ${speedBadge}</div>
+          ${warnNote}
+        `;
+      })();
+
+      const agentStatusBadge = (() => {
+        if (d.online && t) {
+          return `<span class="badge badge-high">Agent Ready</span><div class="text-muted" style="font-size:11px;margin-top:2px;">Terinstall &amp; Aktif</div>`;
+        }
+        if (t) {
+          return `<span class="badge badge-medium">Agent Offline</span><div class="text-muted" style="font-size:11px;margin-top:2px;">Terinstall (Standby)</div>`;
+        }
+        return `<span class="badge badge-emergency">Belum Terinstall</span><div class="text-muted" style="font-size:11px;margin-top:2px;">Menunggu Agent</div>`;
+      })();
+
+      const isAdopted = d.adopted !== false;
+
+      return `
+        <tr style="${!isAdopted ? 'background:#fffdf2;' : ''}">
+          <td>
+            ${powerStatusBadge(d.online)}
+            <div class="text-muted" style="font-size:11px;margin-top:3px;">${formatTimeAgo(d.last_seen)}</div>
+          </td>
+          <td>${agentStatusBadge}</td>
+          <td>
+            <div style="font-weight:500;color:var(--text-main);">
+              ${esc(d.operator_name)}
+              ${!isAdopted ? '<span class="badge badge-medium" style="margin-left:5px;">Menunggu Adopt</span>' : ''}
+            </div>
+            <div class="text-muted" style="font-size:12px;">${esc(d.department)} &bull; ${esc(d.location)}</div>
+          </td>
+          <td>
+            <span class="badge ${d.device_type === 'laptop' ? 'badge-primary' : 'badge-neutral'}">
+              ${d.device_type === 'laptop' ? 'Laptop' : 'PC'}
+            </span>
+            <div class="mono" style="margin-top:3px;">${esc(t?.specs?.hostname || 'Belum lapor')}</div>
+          </td>
+          <td>
+            <div class="mono">${esc(d.mac_address)}</div>
+            <div class="mono text-muted" style="font-size:11.5px;">
+              IP: ${esc(d.static_ip)}
+              ${d.ip_mismatch ? '<span class="badge badge-emergency" style="margin-left:4px;">IP Berubah</span>' : ''}
+            </div>
+          </td>
+          <td><strong>${cpuTemp}</strong></td>
+          <td>${psu}</td>
+          <td>${storageSummary}</td>
+          <td>${memStatus}</td>
+          <td>${batInfo}</td>
+          <td>${netInfo}</td>
+          <td>
+            ${healthBadge(h)}
+            ${
+              h
+                ? `<div class="progress" style="margin-top:5px;">
+                     <div class="progress-bar ${scoreColorClass(h.score)}" style="width:${h.score}%"></div>
+                   </div>`
+                : ''
+            }
+          </td>
+          <td>
+            <div style="display:flex;gap:6px;flex-wrap:nowrap;">
+              ${
+                !isAdopted
+                  ? `<button class="btn btn-success btn-sm" onclick="openAdoptModal('${esc(d.mac_address)}')">
+                       Adopt
+                     </button>
+                     <button class="btn btn-outline-primary btn-sm btn-dimmed" disabled title="Lakukan Adopt terlebih dahulu">
+                       Detail
+                     </button>`
+                  : `<button class="btn btn-light btn-sm btn-dimmed" disabled title="Perangkat sudah di-adopt">
+                       Adopted
+                     </button>
+                     <button class="btn btn-outline-primary btn-sm" onclick="navigate('detail', '${esc(d.mac_address)}')">
+                       Detail
+                     </button>`
+              }
+              <button class="btn btn-light btn-sm" onclick="openLogModal('${esc(d.mac_address)}')" title="Lihat Ping Real-time &amp; Log Aktivitas Agent">
+                Log
+              </button>
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="table-responsive">
+      <table class="noble-table">
+        <thead>
+          <tr>
+            <th>Status Device</th>
+            <th>Status Agent</th>
+            <th>Operator / Site Group</th>
+            <th>Perangkat</th>
+            <th>MAC (Permanen) &amp; IP</th>
+            <th>Suhu CPU</th>
+            <th>PSU / Listrik</th>
+            <th>Storage</th>
+            <th>MemTest</th>
+            <th>Baterai</th>
+            <th>Jaringan</th>
+            <th>Kesehatan Total</th>
+            <th>Aksi</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+// -------------------- View: Devices List --------------------
+function renderDevices(root) {
+  const siteNames = [
+    ...new Set([...state.sites.map((s) => s.name), ...state.devices.map((d) => d.department)]),
+  ].sort();
+  const list = filteredDevices();
+
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h3 class="page-title">Daftar Perangkat PC &amp; Laptop</h3>
+        <p class="page-subtitle">Filter berdasarkan Site / Group (Fakultas, Unit Kerja, Lembaga), status device UP/DOWN, atau kategori kesehatan</p>
+      </div>
+      <div class="header-actions">
+        <button class="btn btn-light" onclick="navigate('sites')">
+          <i data-feather="map-pin"></i> Kelola Site / Group
+        </button>
+        <button class="btn btn-primary" onclick="navigate('register')">
+          <i data-feather="plus"></i> Daftarkan Perangkat Baru
+        </button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-body">
+        <div class="filter-bar">
+          <select class="form-control" style="max-width:210px;" onchange="state.filterCategory=this.value; renderCurrentView();">
+            <option value="all" ${state.filterCategory === 'all' ? 'selected' : ''}>Semua Kategori Kesehatan</option>
+            <option value="high_performance" ${state.filterCategory === 'high_performance' ? 'selected' : ''}>High Performance (80–100%)</option>
+            <option value="medium_performance" ${state.filterCategory === 'medium_performance' ? 'selected' : ''}>Medium Performance (50–79%)</option>
+            <option value="low_performance" ${state.filterCategory === 'low_performance' ? 'selected' : ''}>Low Performance (30–49%)</option>
+            <option value="emergency" ${state.filterCategory === 'emergency' ? 'selected' : ''}>Darurat (&lt;30%)</option>
+          </select>
+
+          <select class="form-control" style="max-width:190px;" onchange="state.filterOnline=this.value; renderCurrentView();">
+            <option value="all" ${state.filterOnline === 'all' ? 'selected' : ''}>Semua Status Device</option>
+            <option value="on" ${state.filterOnline === 'on' ? 'selected' : ''}>UP (Nyala / Aktif)</option>
+            <option value="off" ${state.filterOnline === 'off' ? 'selected' : ''}>DOWN (Sleep / Shutdown)</option>
+          </select>
+
+          <select class="form-control" style="max-width:160px;" onchange="state.filterType=this.value; renderCurrentView();">
+            <option value="all" ${state.filterType === 'all' ? 'selected' : ''}>Semua Tipe</option>
+            <option value="pc" ${state.filterType === 'pc' ? 'selected' : ''}>PC Desktop</option>
+            <option value="laptop" ${state.filterType === 'laptop' ? 'selected' : ''}>Laptop</option>
+          </select>
+
+          <select class="form-control" style="max-width:260px;" onchange="state.filterDept=this.value; renderCurrentView();">
+            <option value="all">Semua Site / Group</option>
+            ${siteNames.map((dep) => `<option value="${esc(dep)}" ${state.filterDept === dep ? 'selected' : ''}>${esc(dep)}</option>`).join('')}
+          </select>
+        </div>
+
+        ${renderDeviceTableHtml(list)}
+      </div>
+    </div>
+  `;
+}
+
+// -------------------- View: Device Detail --------------------
+async function renderDeviceDetail(root) {
+  const d = state.devices.find((x) => x.mac_address === state.selectedMac);
+  if (!d) {
+    root.innerHTML = `<div class="card"><div class="card-body">Perangkat tidak ditemukan. <button class="btn btn-light btn-sm" onclick="navigate('devices')">Kembali</button></div></div>`;
+    return;
+  }
+
+  const t = d.latest_telemetry;
+  const h = d.overall_health;
+  const catClass =
+    h?.category === 'high_performance'
+      ? 'high'
+      : h?.category === 'medium_performance'
+      ? 'medium'
+      : h?.category === 'low_performance'
+      ? 'low'
+      : 'emergency';
+
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <button class="btn btn-light btn-sm" style="margin-bottom:8px;" onclick="navigate('devices')">
+          <i data-feather="arrow-left"></i> Kembali ke Daftar
+        </button>
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+          <h3 class="page-title">${esc(d.operator_name)} — ${esc(t?.specs?.hostname || d.mac_address)}</h3>
+          ${powerStatusBadge(d.online, true)}
+        </div>
+        <p class="page-subtitle">${esc(d.department)} &bull; ${esc(d.location)} &bull; Terakhir aktif: ${formatTimeAgo(d.last_seen)}</p>
+      </div>
+      <div class="header-actions">
+        <button class="btn btn-light" onclick="openEditModal('${esc(d.mac_address)}')">
+          <i data-feather="edit-2"></i> Edit Operator / IP
+        </button>
+        <button class="btn btn-outline-primary" onclick="triggerSimulate('${esc(d.mac_address)}')">
+          <i data-feather="zap"></i> Simulasi Diagnostik
+        </button>
+        ${
+          isAdmin()
+            ? `<button class="btn btn-danger-outline" onclick="deleteDevice('${esc(d.mac_address)}')">
+                 <i data-feather="trash-2"></i> Hapus
+               </button>`
+            : ''
+        }
+      </div>
+    </div>
+
+    <!-- Top Identity & Overall Health Review -->
+    <div class="grid-12">
+      <div class="card col-8">
+        <div class="card-body">
+          <div class="card-header-flex">
+            <span class="card-title"><i data-feather="shield"></i> Ulasan Kesehatan Menyeluruh</span>
+            ${healthBadge(h)}
+          </div>
+          ${
+            h
+              ? `
+                <div class="review-box ${catClass}">
+                  <div style="font-weight:500;margin-bottom:4px;">${esc(h.summary_review)}</div>
+                  <ul class="rec-list">
+                    ${h.recommendations.map((r) => `<li><span>&bull;</span><span>${esc(r)}</span></li>`).join('')}
+                  </ul>
+                </div>
+              `
+              : `<div class="review-box">Menunggu agent mengirim data telemetry pertama untuk MAC <strong>${esc(d.mac_address)}</strong>.</div>`
+          }
+
+          <div class="grid-2" style="margin-bottom:0;margin-top:14px;">
+            <div class="spec-list">
+              <div class="spec-row"><span class="spec-key">Operator / Pemakai</span><span class="spec-val">${esc(d.operator_name)}</span></div>
+              <div class="spec-row"><span class="spec-key">MAC Address (Permanen)</span><span class="spec-val mono">${esc(d.mac_address)}</span></div>
+              <div class="spec-row"><span class="spec-key">Static IP (MikroTik LAN)</span><span class="spec-val mono">${esc(d.static_ip)}</span></div>
+              <div class="spec-row"><span class="spec-key">IP Terdeteksi Agent</span><span class="spec-val mono">${esc(d.last_reported_ip || '-')} ${d.ip_mismatch ? '<span class="badge badge-emergency">Mismatch</span>' : ''}</span></div>
+            </div>
+            <div class="spec-list">
+              <div class="spec-row"><span class="spec-key">Blok Jaringan / Subnet</span><span class="spec-val mono">${esc(d.network_block)} ${d.in_allowed_subnet ? '<span class="badge badge-high">Valid</span>' : '<span class="badge badge-emergency">Di Luar Blok</span>'}</span></div>
+              <div class="spec-row"><span class="spec-key">Tipe Perangkat</span><span class="spec-val">${d.device_type === 'laptop' ? 'Laptop / Notebook' : 'PC Desktop'}</span></div>
+              <div class="spec-row"><span class="spec-key">Sistem Operasi</span><span class="spec-val">${esc(t ? `${t.specs.os_name} ${t.specs.os_version}` : '-')}</span></div>
+              <div class="spec-row"><span class="spec-key">Uptime</span><span class="spec-val">${t ? formatUptime(t.specs.uptime_secs) : '-'}</span></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card col-4">
+        <div class="card-body" style="text-align:center;">
+          <div class="card-title" style="justify-content:center;margin-bottom:8px;">Skor Kesehatan Total</div>
+          <div id="overallGaugeChart" style="min-height:220px;"></div>
+          <div class="text-muted" style="font-size:12px;">
+            80–100% High &bull; 50–79% Medium &bull; 30–49% Low &bull; &lt;30% Darurat
+          </div>
+        </div>
+      </div>
+    </div>
+
+    ${t ? renderHardwareDiagnosticsGrid(t, d.device_type) : ''}
+
+    <!-- History Chart -->
+    <div class="card">
+      <div class="card-body">
+        <div class="card-header-flex">
+          <span class="card-title"><i data-feather="trending-up"></i> Riwayat Skor Kesehatan &amp; Suhu CPU</span>
+        </div>
+        <div id="deviceHistoryChart" style="min-height:260px;"></div>
+      </div>
+    </div>
+  `;
+
+  if (window.feather) feather.replace();
+
+  // Render radial gauge
+  const gaugeEl = document.getElementById('overallGaugeChart');
+  if (gaugeEl && window.ApexCharts) {
+    const score = h ? h.score : 0;
+    state.charts.gauge = new ApexCharts(gaugeEl, {
+      chart: { type: 'radialBar', height: 230, fontFamily: 'Roboto, sans-serif' },
+      series: [score],
+      colors: [scoreHex(score)],
+      plotOptions: {
+        radialBar: {
+          hollow: { size: '64%' },
+          dataLabels: {
+            name: { show: true, fontSize: '12px', color: '#7987a1' },
+            value: { fontSize: '30px', fontWeight: 700, formatter: (v) => `${v}%` },
+          },
+        },
+      },
+      labels: [h ? h.category.replace('_', ' ').toUpperCase() : 'NO DATA'],
+    });
+    state.charts.gauge.render();
+  }
+
+  // Fetch and render history
+  try {
+    const history = await fetchJSON(`/api/devices/${encodeURIComponent(d.mac_address)}/history?limit=30`);
+    const histEl = document.getElementById('deviceHistoryChart');
+    if (histEl && window.ApexCharts && history.length) {
+      state.charts.history = new ApexCharts(histEl, {
+        chart: { type: 'area', height: 255, toolbar: { show: false }, fontFamily: 'Roboto, sans-serif' },
+        series: [
+          { name: 'Skor Kesehatan (%)', data: history.map((p) => p.overall_score) },
+          { name: 'Suhu CPU (°C)', data: history.map((p) => Number(p.cpu_temp_c.toFixed(1))) },
+          { name: 'Beban RAM (%)', data: history.map((p) => Number(p.memory_usage_pct.toFixed(1))) },
+        ],
+        colors: ['#6571ff', '#ff3366', '#05a34a'],
+        stroke: { curve: 'smooth', width: 2 },
+        fill: { type: 'gradient', gradient: { opacityFrom: 0.25, opacityTo: 0.02 } },
+        xaxis: {
+          categories: history.map((p) =>
+            new Date(p.timestamp).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })
+          ),
+        },
+        yaxis: { min: 0, max: 100 },
+        grid: { borderColor: '#f1f3f5' },
+      });
+      state.charts.history.render();
+    } else if (histEl) {
+      histEl.innerHTML = '<p class="text-muted" style="text-align:center;padding:30px;">Belum ada data histori.</p>';
+    }
+  } catch (_) {}
+}
+
+function renderHardwareDiagnosticsGrid(t, deviceType) {
+  const gpusHtml = t.gpu_diags
+    .map((g, idx) => {
+      const spec = t.specs.gpus[idx];
+      return `
+        <div style="padding:10px 12px;border:1px solid var(--border-color);border-radius:6px;margin-bottom:10px;background:#fafbfd;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <div>
+              <strong>${esc(g.name)}</strong>
+              <span class="badge ${g.is_external ? 'badge-primary' : 'badge-neutral'}" style="margin-left:6px;">
+                ${g.is_external ? 'VGA Eksternal / Dedicated' : 'VGA Onboard / Internal'}
+              </span>
+            </div>
+            ${statusPill(g.vga_test_result)}
+          </div>
+          <div class="spec-row"><span class="spec-key">Suhu / Beban GPU</span><span class="spec-val">${g.temperature_c.toFixed(1)}°C &bull; ${g.usage_percent.toFixed(0)}%</span></div>
+          <div class="spec-row"><span class="spec-key">VRAM Terpakai / Total</span><span class="spec-val">${g.vram_used_mb} MB / ${g.vram_total_mb} MB</span></div>
+          <div class="spec-row"><span class="spec-key">Driver</span><span class="spec-val mono">${esc(spec?.driver_version || '-')}</span></div>
+          <div class="spec-row"><span class="spec-key">Hasil VGA Test</span><span class="spec-val">${esc(g.vga_test_detail)} (Skor ${g.health_score}%)</span></div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const allParts = t.active_partitions || [];
+
+  const renderPartitionCard = (p) => `
+    <div class="partition-box">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+        <div>
+          <strong class="mono" style="font-size:13.5px;">${esc(p.mount_point)}</strong>
+          <span style="font-size:12.5px;margin-left:4px;">${esc(p.volume_label)}</span>
+        </div>
+        <span class="badge badge-neutral mono">${esc(p.file_system)}</span>
+      </div>
+      <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:5px;">
+        <span class="text-muted">${p.used_gb.toFixed(1)} GB / ${p.total_gb.toFixed(1)} GB (Sisa ${p.free_gb.toFixed(1)} GB)</span>
+        <strong style="color:${p.used_percent >= 85 ? 'var(--danger)' : p.used_percent >= 70 ? 'var(--warning-dark)' : 'var(--success)'};">${p.used_percent.toFixed(1)}%</strong>
+      </div>
+      <div class="progress">
+        <div class="progress-bar ${usageColorClass(p.used_percent)}" style="width:${Math.min(100, p.used_percent)}%"></div>
+      </div>
+    </div>
+  `;
+
+  const storagesHtml = t.storage_diags
+    .map((s, idx) => {
+      const spec = (t.specs.storages || [])[idx];
+      const cap = s.capacity_gb || spec?.capacity_gb || 0;
+      const iface = s.interface || spec?.interface || '-';
+      const serial = s.serial_number || spec?.serial_number || '-';
+      const diskParts = (s.partitions && s.partitions.length)
+        ? s.partitions
+        : allParts.filter((p) => p.disk_name && s.name.toLowerCase().includes(p.disk_name.toLowerCase()));
+
+      return `
+        <div style="padding:14px 16px;border:1px solid var(--border-color);border-radius:6px;margin-bottom:14px;background:#fafbfd;">
+          <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+            <div>
+              <strong style="font-size:14.5px;">Storage #${idx + 1}: ${esc(s.name)} — ${esc(s.model)}</strong>
+              <span class="badge badge-primary" style="margin-left:6px;">${esc(s.media_type)}</span>
+              ${cap ? `<span class="badge badge-neutral" style="margin-left:4px;">${cap} GB</span>` : ''}
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="badge badge-neutral">${diskParts.length} Partisi Aktif</span>
+              ${statusPill(s.smart_status)}
+            </div>
+          </div>
+
+          <div class="grid-2" style="margin-bottom:8px;gap:12px;">
+            <div class="spec-list">
+              <div class="spec-row"><span class="spec-key">Kesehatan S.M.A.R.T.</span><span class="spec-val"><strong>${s.health_percent}%</strong> (Wear Level ${s.wear_level_pct}%)</span></div>
+              <div class="spec-row"><span class="spec-key">Suhu Drive / Total Terpakai</span><span class="spec-val">${s.temperature_c.toFixed(1)}°C &bull; <strong>${s.used_percent.toFixed(1)}%</strong></span></div>
+              <div class="spec-row"><span class="spec-key">Reallocated / Bad Sectors</span><span class="spec-val">${s.reallocated_sectors}</span></div>
+            </div>
+            <div class="spec-list">
+              <div class="spec-row"><span class="spec-key">Interface / Kapasitas</span><span class="spec-val">${esc(iface)} &bull; ${cap ? `${cap} GB` : '-'}</span></div>
+              <div class="spec-row"><span class="spec-key">Serial Number</span><span class="spec-val mono">${esc(serial)}</span></div>
+              <div class="spec-row"><span class="spec-key">Catatan S.M.A.R.T.</span><span class="spec-val">${esc(s.detail)}</span></div>
+            </div>
+          </div>
+
+          ${
+            diskParts.length
+              ? `
+                <div style="margin-top:8px;padding-top:8px;border-top:1px dashed #dde2eb;">
+                  <div style="font-size:12px;font-weight:600;color:var(--text-muted);text-transform:uppercase;">
+                    Partisi Aktif pada ${esc(s.name)} (${diskParts.length} partisi):
+                  </div>
+                  <div class="partition-grid">
+                    ${diskParts.map(renderPartitionCard).join('')}
+                  </div>
+                </div>
+              `
+              : ''
+          }
+        </div>
+      `;
+    })
+    .join('');
+
+  const allPartitionsSummaryHtml = allParts.length
+    ? `
+      <div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-color);">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <strong style="font-size:13px;">Ringkasan Seluruh Partisi Aktif (${allParts.length} Partisi)</strong>
+          <span class="text-muted" style="font-size:12px;">Hijau &lt;70% &bull; Kuning 70–84% &bull; Merah &ge;85%</span>
+        </div>
+        <div class="table-responsive">
+          <table class="noble-table">
+            <thead>
+              <tr>
+                <th>Partisi</th>
+                <th>Label Volume</th>
+                <th>Storage Induk</th>
+                <th>Filesystem</th>
+                <th>Terpakai / Total</th>
+                <th>Sisa Kosong</th>
+                <th style="min-width:150px;">Penggunaan (%)</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${allParts
+                .map(
+                  (p) => `
+                  <tr>
+                    <td class="mono"><strong>${esc(p.mount_point)}</strong></td>
+                    <td>${esc(p.volume_label)}</td>
+                    <td class="mono text-muted">${esc(p.disk_name)}</td>
+                    <td><span class="badge badge-neutral mono">${esc(p.file_system)}</span></td>
+                    <td>${p.used_gb.toFixed(1)} GB / ${p.total_gb.toFixed(1)} GB</td>
+                    <td>${p.free_gb.toFixed(1)} GB</td>
+                    <td>
+                      <div style="display:flex;align-items:center;gap:8px;">
+                        <div class="progress" style="flex:1;">
+                          <div class="progress-bar ${usageColorClass(p.used_percent)}" style="width:${Math.min(100, p.used_percent)}%"></div>
+                        </div>
+                        <strong style="min-width:44px;text-align:right;">${p.used_percent.toFixed(1)}%</strong>
+                      </div>
+                    </td>
+                  </tr>
+                `
+                )
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `
+    : '';
+
+  const ramModulesHtml = (t.specs.memory.modules || [])
+    .map(
+      (m) => `
+        <div class="spec-row">
+          <span class="spec-key">${esc(m.slot)} (${esc(m.manufacturer)})</span>
+          <span class="spec-val mono">${m.capacity_gb} GB ${esc(m.memory_type)} @ ${m.speed_mhz} MHz</span>
+        </div>
+      `
+    )
+    .join('');
+
+  const batteryHtml =
+    t.battery_diag && t.battery_diag.present
+      ? `
+        <div class="spec-list">
+          <div class="spec-row"><span class="spec-key">Status Baterai</span><span class="spec-val">${statusPill(t.battery_diag.status)}</span></div>
+          <div class="spec-row"><span class="spec-key">Kesehatan Baterai / Wear Level</span><span class="spec-val"><strong>${t.battery_diag.health_percent}%</strong> (Aus ${t.battery_diag.wear_level_pct}%)</span></div>
+          <div class="spec-row"><span class="spec-key">Cycle Count</span><span class="spec-val"><strong>${t.battery_diag.cycle_count} siklus</strong></span></div>
+          <div class="spec-row"><span class="spec-key">Design Capacity (Bawaan Awal)</span><span class="spec-val"><strong>${(t.battery_diag.design_capacity_mwh / 1000).toFixed(2)} Wh</strong> (${t.battery_diag.design_capacity_kwh.toFixed(4)} kWh)</span></div>
+          <div class="spec-row"><span class="spec-key">Full Charge Capacity (Saat Ini)</span><span class="spec-val"><strong>${(t.battery_diag.full_charge_capacity_mwh / 1000).toFixed(2)} Wh</strong> (${t.battery_diag.full_charge_capacity_kwh.toFixed(4)} kWh)</span></div>
+          <div class="spec-row"><span class="spec-key">Sisa Daya Saat Ini</span><span class="spec-val">${t.battery_diag.charge_percent}%</span></div>
+          <div class="spec-row"><span class="spec-key">Analisis</span><span class="spec-val">${esc(t.battery_diag.detail)}</span></div>
+        </div>
+      `
+      : `<p class="text-muted">${deviceType === 'laptop' ? 'Sensor baterai tidak terdeteksi.' : 'Perangkat bertipe PC Desktop (menggunakan daya AC langsung melalui PSU, tidak memiliki baterai internal).'}</p>`;
+
+  return `
+    <div class="grid-2">
+      <!-- CPU -->
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex">
+            <span class="card-title"><i data-feather="cpu"></i> Prosesor (CPU) &amp; Suhu</span>
+            ${statusPill(t.cpu_diag.status)}
+          </div>
+          <div class="spec-list">
+            <div class="spec-row"><span class="spec-key">Model Prosesor</span><span class="spec-val">${esc(t.specs.cpu.model)}</span></div>
+            <div class="spec-row"><span class="spec-key">Core / Thread / Arsitektur</span><span class="spec-val">${t.specs.cpu.cores}C / ${t.specs.cpu.threads}T (${esc(t.specs.cpu.architecture)})</span></div>
+            <div class="spec-row"><span class="spec-key">Clock (Base / Max / Real-time)</span><span class="spec-val">${t.specs.cpu.base_clock_mhz} / ${t.specs.cpu.max_clock_mhz} / <strong>${t.cpu_diag.clock_mhz} MHz</strong></span></div>
+            <div class="spec-row"><span class="spec-key">Suhu CPU Real-time</span><span class="spec-val" style="font-size:16px;color:${t.cpu_diag.temperature_c >= 80 ? 'var(--danger)' : 'var(--success)'};"><strong>${t.cpu_diag.temperature_c.toFixed(1)} °C</strong></span></div>
+            <div class="spec-row"><span class="spec-key">CPU Usage / Skor Kesehatan</span><span class="spec-val">${t.cpu_diag.usage_percent.toFixed(1)}% &bull; <strong>Skor ${t.cpu_diag.health_score}%</strong></span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Power Supply / Kelistrikan -->
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex">
+            <span class="card-title"><i data-feather="zap"></i> Kelistrikan &amp; Power Supply (PSU)</span>
+            ${statusPill(t.power_diag.psu_status)}
+          </div>
+          <div class="spec-list">
+            <div class="spec-row"><span class="spec-key">Rail +12V (ATX ±5%: 11.4–12.6V)</span><span class="spec-val mono"><strong>${t.power_diag.voltage_12v.toFixed(2)} V</strong></span></div>
+            <div class="spec-row"><span class="spec-key">Rail +5V (ATX ±5%: 4.75–5.25V)</span><span class="spec-val mono"><strong>${t.power_diag.voltage_5v.toFixed(2)} V</strong></span></div>
+            <div class="spec-row"><span class="spec-key">Rail +3.3V / VCore</span><span class="spec-val mono">${t.power_diag.voltage_3v3.toFixed(2)} V &bull; VCore ${t.power_diag.vcore_v.toFixed(2)} V</span></div>
+            <div class="spec-row"><span class="spec-key">Fluktuasi Tegangan</span><span class="spec-val">${t.power_diag.voltage_fluctuation_pct.toFixed(1)}% &bull; <strong>Skor ${t.power_diag.health_score}%</strong></span></div>
+            <div class="spec-row"><span class="spec-key">Diagnosis Kelistrikan</span><span class="spec-val">${esc(t.power_diag.detail)}</span></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- GPU / VGA Test -->
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex">
+            <span class="card-title"><i data-feather="tv"></i> GPU / VGA Test (Onboard &amp; Eksternal)</span>
+            <span class="badge badge-primary">${t.gpu_diags.length} GPU Terdeteksi</span>
+          </div>
+          ${gpusHtml || '<p class="text-muted">Tidak ada data GPU.</p>'}
+        </div>
+      </div>
+
+      <!-- Memory & MemTest -->
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex">
+            <span class="card-title"><i data-feather="layers"></i> RAM &amp; MemTest Real-time</span>
+            ${statusPill(t.memory_diag.memtest_status)}
+          </div>
+          <div class="spec-list">
+            <div class="spec-row"><span class="spec-key">Total RAM / Tipe / Speed</span><span class="spec-val">${t.specs.memory.total_gb} GB ${esc(t.specs.memory.memory_type)} (${t.specs.memory.speed_mhz} MHz)</span></div>
+            <div class="spec-row"><span class="spec-key">Terpakai / Tersedia</span><span class="spec-val">${t.memory_diag.used_gb.toFixed(2)} GB / ${t.memory_diag.available_gb.toFixed(2)} GB (${t.memory_diag.usage_percent.toFixed(1)}%)</span></div>
+            <div class="spec-row"><span class="spec-key">MemTest Errors / Bandwidth</span><span class="spec-val"><strong>${t.memory_diag.memtest_errors} error</strong> &bull; ${Math.round(t.memory_diag.memtest_bandwidth_mbps)} MB/s</span></div>
+            <div class="spec-row"><span class="spec-key">Hasil MemTest</span><span class="spec-val">${esc(t.memory_diag.memtest_detail)} (Skor ${t.memory_diag.health_score}%)</span></div>
+            ${ramModulesHtml}
+          </div>
+        </div>
+      </div>
+
+      <!-- Battery (Laptop) & Motherboard -->
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex">
+            <span class="card-title"><i data-feather="battery-charging"></i> Baterai Laptop (kWh &amp; Cycle Count)</span>
+          </div>
+          ${batteryHtml}
+          <hr style="border:none;border-top:1px solid var(--border-color);margin:16px 0;" />
+          <div class="card-header-flex" style="margin-bottom:10px;">
+            <span class="card-title"><i data-feather="sliders"></i> Cek Otomatis Motherboard</span>
+            ${statusPill(t.mobo_diag.auto_check_status)}
+          </div>
+          <div class="spec-list">
+            <div class="spec-row"><span class="spec-key">Motherboard</span><span class="spec-val">${esc(t.specs.motherboard.manufacturer)} ${esc(t.specs.motherboard.model)}</span></div>
+            <div class="spec-row"><span class="spec-key">BIOS / Tanggal</span><span class="spec-val mono">${esc(t.specs.motherboard.bios_version)} (${esc(t.specs.motherboard.bios_date)})</span></div>
+            <div class="spec-row"><span class="spec-key">Suhu Chipset / Kipas</span><span class="spec-val">${t.mobo_diag.chipset_temp_c.toFixed(1)}°C &bull; ${t.mobo_diag.fan_rpm} RPM</span></div>
+            <div class="spec-row"><span class="spec-key">PnP / Bus Error</span><span class="spec-val">${t.mobo_diag.pnp_error_count} error &bull; <strong>Skor ${t.mobo_diag.health_score}%</strong></span></div>
+            <div class="spec-row"><span class="spec-key">Status Otomatis</span><span class="spec-val">${esc(t.mobo_diag.detail)}</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Full-Width Network Adapter & Speed Diagnostics Card -->
+    ${(() => {
+      const n = t.network_diag;
+      if (!n) {
+        return `
+          <div class="card">
+            <div class="card-body">
+              <div class="card-title"><i data-feather="wifi"></i> Detail Jaringan &amp; Adapter Aktif</div>
+              <p class="text-muted" style="margin-top:8px;">Data detail adapter jaringan belum dikirim oleh agent.</p>
+            </div>
+          </div>
+        `;
+      }
+      const isWifi = n.connection_type === 'WiFi';
+      return `
+        <div class="card">
+          <div class="card-body">
+            <div class="card-header-flex">
+              <span class="card-title">
+                <i data-feather="${isWifi ? 'wifi' : 'globe'}"></i>
+                Detail Jaringan &amp; Adapter Aktif (${isWifi ? 'WiFi / Wireless' : 'LAN / Ethernet'})
+              </span>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <span class="badge ${isWifi ? 'badge-primary' : 'badge-neutral'}">${esc(n.connection_type)}</span>
+                <span class="badge ${n.is_gigabit_link ? 'badge-high' : 'badge-medium'}">${esc(n.speed_label)}</span>
+              </div>
+            </div>
+
+            <div class="grid-2" style="margin-bottom:0;">
+              <div class="spec-list">
+                <div class="spec-row"><span class="spec-key">Nama Adapter / NIC Aktif</span><span class="spec-val"><strong>${esc(n.adapter_name)}</strong></span></div>
+                <div class="spec-row"><span class="spec-key">Interface / Alias</span><span class="spec-val mono">${esc(n.interface_alias)}</span></div>
+                <div class="spec-row"><span class="spec-key">Driver Versi &amp; Vendor</span><span class="spec-val mono">${esc(n.driver_version)} (${esc(n.driver_provider)})</span></div>
+                <div class="spec-row"><span class="spec-key">Kecepatan Link Real-time</span><span class="spec-val"><strong>${esc(n.speed_label)}</strong> (${n.link_speed_mbps} Mbps)</span></div>
+              </div>
+              <div class="spec-list">
+                ${
+                  isWifi
+                    ? `
+                      <div class="spec-row"><span class="spec-key">Standar WiFi Aktif (Driver)</span><span class="spec-val"><span class="badge badge-primary">${esc(n.wifi_standard)}</span></span></div>
+                      <div class="spec-row"><span class="spec-key">SSID Terhubung</span><span class="spec-val mono">${esc(n.wifi_ssid || '-')}</span></div>
+                      <div class="spec-row"><span class="spec-key">Pita Frekuensi / Sinyal</span><span class="spec-val">${esc(n.wifi_band || '-')} &bull; <strong>${n.wifi_signal_pct}%</strong></span></div>
+                    `
+                    : `
+                      <div class="spec-row"><span class="spec-key">Dukungan Gigabit Driver/NIC</span><span class="spec-val">${n.driver_supports_gigabit ? '<span class="badge badge-high">Support Gigabit (1 Gbps+)</span>' : '<span class="badge badge-medium">Hanya Fast Ethernet (100 Mbps)</span>'}</span></div>
+                      <div class="spec-row"><span class="spec-key">Status Link LAN Saat Ini</span><span class="spec-val">${n.is_gigabit_link ? '<span class="badge badge-high">Aktif 1 Gbps / Gigabit</span>' : '<span class="badge badge-medium">Aktif 100 Mbps</span>'}</span></div>
+                    `
+                }
+                <div class="spec-row"><span class="spec-key">Analisis Jaringan</span><span class="spec-val">${esc(n.detail)}</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    })()}
+
+    <!-- Full-Width Multi-Storage & Active Partitions Card -->
+    <div class="card">
+      <div class="card-body">
+        <div class="card-header-flex">
+          <span class="card-title"><i data-feather="hard-drive"></i> Detail Storage Aktif &amp; Partisi (${t.storage_diags.length} Storage Fisik &bull; ${allParts.length} Partisi Aktif)</span>
+          <div style="display:flex;gap:6px;">
+            <span class="badge badge-primary">${t.storage_diags.length} Storage Aktif</span>
+            <span class="badge badge-high">${allParts.length} Partisi Aktif</span>
+          </div>
+        </div>
+        ${storagesHtml || '<p class="text-muted">Tidak ada data storage.</p>'}
+        ${allPartitionsSummaryHtml}
+      </div>
+    </div>
+  `;
+}
+
+// -------------------- View: Register Device --------------------
+function renderRegister(root) {
+  const defaultCidr = state.networks[0]?.cidr || '192.168.10.0/24';
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h3 class="page-title">Registrasi Awal Perangkat PC / Laptop</h3>
+        <p class="page-subtitle">Daftarkan nama operator/pemakai, MAC Address permanen, dan Static IP LAN (MikroTik)</p>
+      </div>
+    </div>
+
+    <div class="grid-12">
+      <div class="card col-7">
+        <div class="card-body">
+          <div class="card-title" style="margin-bottom:16px;"><i data-feather="user-plus"></i> Formulir Pendaftaran Perangkat</div>
+          <form onsubmit="submitRegisterDevice(event)">
+            <div class="form-grid-2">
+              <div class="form-group">
+                <label>Nama Operator / Human Pemakai *</label>
+                <input type="text" id="regOperator" class="form-control" placeholder="Contoh: Dr. Ahmad Fauzi" required />
+              </div>
+              <div class="form-group">
+                <label>Tipe Perangkat *</label>
+                <select id="regType" class="form-control">
+                  <option value="pc">PC Desktop</option>
+                  <option value="laptop">Laptop / Notebook</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-group">
+                <label>MAC Address (Permanen) *</label>
+                <input type="text" id="regMac" class="form-control mono" placeholder="AA:BB:CC:DD:EE:FF" required />
+              </div>
+              <div class="form-group">
+                <label>Static IP LAN (MikroTik) *</label>
+                <input type="text" id="regIp" class="form-control mono" placeholder="192.168.10.50" required />
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="form-group">
+                <label>Site / Group (Fakultas / Unit Kerja / Lembaga) *</label>
+                <select id="regDept" class="form-control" required>
+                  ${siteOptionsHtml()}
+                </select>
+              </div>
+              <div class="form-group">
+                <label>Lokasi / Ruangan *</label>
+                <input type="text" id="regLoc" class="form-control" placeholder="Contoh: Gedung A — Lab 2" required />
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>Blok Jaringan / Subnet CIDR *</label>
+              <input type="text" id="regSubnet" class="form-control mono" value="${esc(defaultCidr)}" required />
+            </div>
+
+            <div class="form-group">
+              <label>Catatan Perangkat</label>
+              <textarea id="regNotes" class="form-control" rows="2" placeholder="Contoh: PC operator keuangan, jalur LAN port 12"></textarea>
+            </div>
+
+            <button type="submit" class="btn btn-primary">
+              <i data-feather="save"></i> Daftarkan ke Server
+            </button>
+          </form>
+        </div>
+      </div>
+
+      <div class="card col-5">
+        <div class="card-body">
+          <div class="card-title" style="margin-bottom:14px;"><i data-feather="info"></i> Alur Registrasi &amp; IP Static</div>
+          <ol style="padding-left:18px;display:flex;flex-direction:column;gap:10px;font-size:13.5px;color:#495057;">
+            <li><strong>MAC Address Bersifat Permanen:</strong> Digunakan sebagai identitas unik perangkat keras yang tidak berubah meskipun IP atau operator diperbarui.</li>
+            <li><strong>Static IP LAN via MikroTik:</strong> Setelah perangkat didaftarkan di sini, buka menu <em>Blok IP &amp; MikroTik</em> untuk menyalin perintah DHCP Static Lease secara otomatis.</li>
+            <li><strong>Validasi Satu Network:</strong> Agent yang berjalan di PC/Laptop hanya akan diterima server jika MAC terdaftar dan berada di dalam blok IP instansi yang diizinkan.</li>
+          </ol>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// -------------------- View: Network & MikroTik --------------------
+async function renderNetwork(root) {
+  let script = '# Memuat script MikroTik...';
+  try {
+    const res = await fetch('/api/mikrotik/leases', { headers: authHeaders() });
+    if (res.ok) {
+      script = await res.text();
+      state.mikrotikScript = script;
+    }
+  } catch (_) {}
+
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h3 class="page-title">Manajemen Blok IP &amp; Static Lease MikroTik</h3>
+        <p class="page-subtitle">Atur subnet jaringan instansi dan ekspor konfigurasi Static IP LAN untuk MikroTik RouterOS</p>
+      </div>
+    </div>
+
+    <div class="grid-12">
+      <div class="card col-5">
+        <div class="card-body">
+          <div class="card-title" style="margin-bottom:14px;"><i data-feather="plus-square"></i> Tambah Blok IP / Subnet</div>
+          <form onsubmit="submitAddNetwork(event)">
+            <div class="form-group">
+              <label>Subnet CIDR *</label>
+              <input type="text" id="netCidr" class="form-control mono" placeholder="192.168.30.0/24" required />
+            </div>
+            <div class="form-group">
+              <label>Deskripsi Unit / VLAN *</label>
+              <input type="text" id="netDesc" class="form-control" placeholder="LAN Gedung Rektorat" required />
+            </div>
+            <div class="form-grid-2">
+              <div class="form-group">
+                <label>Nama DHCP Server MikroTik</label>
+                <input type="text" id="netDhcp" class="form-control mono" value="dhcp1" />
+              </div>
+              <div class="form-group">
+                <label>Gateway IP</label>
+                <input type="text" id="netGw" class="form-control mono" placeholder="192.168.30.1" />
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm">Tambah Subnet</button>
+          </form>
+
+          <hr style="border:none;border-top:1px solid var(--border-color);margin:18px 0;" />
+          <div class="card-title" style="margin-bottom:10px;">Blok IP Terdaftar</div>
+          ${state.networks
+            .map(
+              (n) => `
+              <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px dashed #eef0f4;">
+                <div>
+                  <div class="mono" style="font-weight:600;">${esc(n.cidr)}</div>
+                  <div class="text-muted" style="font-size:12px;">${esc(n.description)} (DHCP: ${esc(n.mikrotik_dhcp_server)})</div>
+                </div>
+                <button class="btn btn-danger-outline btn-sm" onclick="deleteNetwork(${n.id})">Hapus</button>
+              </div>
+            `
+            )
+            .join('')}
+        </div>
+      </div>
+
+      <div class="card col-7">
+        <div class="card-body">
+          <div class="card-header-flex">
+            <span class="card-title"><i data-feather="terminal"></i> Script MikroTik Static IP Lease (.rsc)</span>
+            <div style="display:flex;gap:8px;">
+              <button class="btn btn-light btn-sm" onclick="copyMikrotikScript()">Copy Script</button>
+              <button class="btn btn-primary btn-sm" onclick="downloadMikrotikScript()">Download .rsc</button>
+            </div>
+          </div>
+          <div class="code-block" id="mikrotikCode">${esc(script)}</div>
+        </div>
+      </div>
+    </div>
+  `;
+  if (window.feather) feather.replace();
+}
+
+// -------------------- View: Alerts & Emergency --------------------
+function renderAlerts(root) {
+  const alerts = filteredDevices(true);
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h3 class="page-title">Peringatan Darurat &amp; Low Performance</h3>
+        <p class="page-subtitle">Perangkat dengan skor kesehatan di bawah 50% yang memerlukan tindakan segera</p>
+      </div>
+    </div>
+
+    ${
+      !alerts.length
+        ? `<div class="card"><div class="card-body" style="text-align:center;padding:40px;">
+             <span class="badge badge-high" style="font-size:14px;padding:8px 16px;">Semua Perangkat Terpantau Aman</span>
+           </div></div>`
+        : alerts
+            .map((d) => {
+              const h = d.overall_health;
+              const isCrit = h.category === 'emergency';
+              return `
+                <div class="card">
+                  <div class="card-body">
+                    <div class="card-header-flex">
+                      <div>
+                        <strong style="font-size:16px;">${esc(d.operator_name)}</strong>
+                        <span class="text-muted"> — ${esc(d.department)} (${esc(d.location)})</span>
+                        <div class="mono text-muted" style="font-size:12px;margin-top:2px;">
+                          MAC: ${esc(d.mac_address)} &bull; IP: ${esc(d.static_ip)}
+                        </div>
+                      </div>
+                      <div style="display:flex;align-items:center;gap:10px;">
+                        ${healthBadge(h)}
+                        <button class="btn btn-primary btn-sm" onclick="navigate('detail', '${esc(d.mac_address)}')">Periksa Detail</button>
+                      </div>
+                    </div>
+                    <div class="review-box ${isCrit ? 'emergency' : 'low'}" style="margin-bottom:0;">
+                      <strong>${esc(h.summary_review)}</strong>
+                      <ul class="rec-list">
+                        ${h.recommendations.map((r) => `<li><span>&bull;</span><span>${esc(r)}</span></li>`).join('')}
+                      </ul>
+                    </div>
+                  </div>
+                </div>
+              `;
+            })
+            .join('')
+    }
+  `;
+}
+
+// -------------------- View: Agent Guide --------------------
+function getAgentInstallOneLiner() {
+  const serverUrl = (document.getElementById('agentServerUrl')?.value || window.location.origin).trim().replace(/\/+$/, '');
+  const subnet = (document.getElementById('agentSubnetSelect')?.value || state.networks[0]?.cidr || '10.10.10.0/24').trim();
+  const interval = parseInt(document.getElementById('agentIntervalInput')?.value || '15', 10) || 15;
+  return `irm "${serverUrl}/install.ps1?subnet=${encodeURIComponent(subnet)}&interval=${interval}" | iex`;
+}
+
+function updateAgentCommandPreview() {
+  const el = document.getElementById('agentOneLinerCode');
+  if (el) el.textContent = getAgentInstallOneLiner();
+  const dlScript = document.getElementById('btnDownloadInstallPs1');
+  if (dlScript) {
+    const serverUrl = (document.getElementById('agentServerUrl')?.value || window.location.origin).trim().replace(/\/+$/, '');
+    const subnet = (document.getElementById('agentSubnetSelect')?.value || state.networks[0]?.cidr || '10.10.10.0/24').trim();
+    const interval = parseInt(document.getElementById('agentIntervalInput')?.value || '15', 10) || 15;
+    dlScript.href = `${serverUrl}/install.ps1?subnet=${encodeURIComponent(subnet)}&interval=${interval}`;
+  }
+}
+
+function copyTextToClipboard(text) {
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(text);
+  }
+  return new Promise((resolve, reject) => {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+      resolve();
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+function copyAgentOneLiner(btnEl) {
+  const cmd = getAgentInstallOneLiner();
+  copyTextToClipboard(cmd)
+    .then(() => {
+      showToast('Perintah PowerShell disalin! Tinggal paste di PowerShell PC Client.', 'success');
+      if (btnEl) {
+        const orig = btnEl.innerHTML;
+        btnEl.classList.add('copied');
+        btnEl.innerHTML = '<i data-feather="check"></i> Copied';
+        if (window.feather) feather.replace();
+        setTimeout(() => {
+          btnEl.classList.remove('copied');
+          btnEl.innerHTML = orig;
+          if (window.feather) feather.replace();
+        }, 1800);
+      }
+    })
+    .catch(() => showToast('Gagal menyalin otomatis, silakan blok & Ctrl+C manual.', 'error'));
+}
+
+function renderAgentGuide(root) {
+  const serverUrl = window.location.origin;
+  const defaultCidr = state.networks[0]?.cidr || '10.10.10.0/24';
+  const subnetOpts = state.networks.length
+    ? state.networks.map((n) => `<option value="${esc(n.cidr)}">${esc(n.cidr)} — ${esc(n.description)}</option>`).join('')
+    : `<option value="10.10.10.0/24">10.10.10.0/24</option>`;
+  const initialCmd = `irm "${serverUrl}/install.ps1?subnet=${encodeURIComponent(defaultCidr)}&interval=15" | iex`;
+
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h3 class="page-title">Panduan &amp; Installer Otomatis DiagNode Agent</h3>
+        <p class="page-subtitle">Cukup copy-paste 1 baris di PowerShell (Run as Administrator) pada PC / Laptop Client — tanpa perlu flashdisk</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-body">
+        <div class="card-header-flex">
+          <span class="card-title"><i data-feather="terminal"></i> Installer 1-Baris PowerShell (Auto-Download &amp; Menu Interaktif)</span>
+          <button class="btn btn-primary btn-sm" onclick="copyAgentOneLiner()">
+            <i data-feather="copy"></i> Copy Perintah PowerShell
+          </button>
+        </div>
+
+        <div class="grid-3" style="margin-bottom:14px;">
+          <div class="form-group" style="margin-bottom:0;">
+            <label>URL Server DiagNode (IP LAN Server)</label>
+            <input type="text" id="agentServerUrl" class="form-control mono" value="${esc(serverUrl)}" oninput="updateAgentCommandPreview()" />
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>Blok Subnet Jaringan Client</label>
+            <select id="agentSubnetSelect" class="form-control mono" onchange="updateAgentCommandPreview()">
+              ${subnetOpts}
+            </select>
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>Interval Laporan (detik)</label>
+            <input type="number" id="agentIntervalInput" class="form-control mono" value="15" min="5" max="3600" oninput="updateAgentCommandPreview()" />
+          </div>
+        </div>
+
+        <p style="margin-bottom:8px;font-size:13px;color:#495057;">
+          <strong>Langkah di PC Client:</strong> Buka <strong>Windows PowerShell (Run as Administrator)</strong>, lalu paste &amp; tekan Enter:
+        </p>
+        <div class="code-box-wrap">
+          <div class="code-block" id="agentOneLinerCode" style="font-size:13.5px;color:#7dd3fc;">${esc(initialCmd)}</div>
+          <button type="button" class="code-copy-btn" onclick="copyAgentOneLiner(this)" title="Copy seluruh script">
+            <i data-feather="copy"></i> Copy
+          </button>
+        </div>
+
+        <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+          <a href="/download/diagnode-agent.exe" class="btn btn-outline-primary btn-sm" download="diagnode-agent.exe">
+            <i data-feather="download"></i> Download diagnode-agent.exe (Manual)
+          </a>
+          <a href="/install.ps1?subnet=${encodeURIComponent(defaultCidr)}&interval=15" id="btnDownloadInstallPs1" class="btn btn-light btn-sm" download="install-diagnode-agent.ps1">
+            <i data-feather="file-text"></i> Download Script install.ps1
+          </a>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-body">
+          <div class="card-title" style="margin-bottom:12px;"><i data-feather="list"></i> Tampilan Menu Interaktif di PC Client</div>
+          <p class="text-muted" style="font-size:12.5px;margin-bottom:10px;">
+            Setelah perintah di atas dijalankan, PowerShell di PC Client otomatis menampilkan menu pilihan berikut:
+          </p>
+          <div class="code-block" style="font-size:12px;">____________________________________________________________
+
+             DiagNode Agent Installer &amp; Manager
+____________________________________________________________
+
+      [1] Install &amp; Jalankan Background  - Otomatis saat Startup
+      [2] Tes Koneksi (Kirim Sekali)     - Uji telemetry ke Server
+      [3] Cek Status Agent               - Task &amp; Proses Aktif
+      [4] Restart Agent                  - Mulai ulang service
+      [5] Uninstall Agent                - Hapus dari PC ini
+
+      [0] Exit
+____________________________________________________________
+
+  Pilih menu [1,2,3,4,5,0]:</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-body">
+          <div class="card-title" style="margin-bottom:12px;"><i data-feather="check-circle"></i> Alur Setelah Install di PC Client</div>
+          <ol style="padding-left:18px;line-height:1.9;color:#495057;font-size:13.5px;">
+            <li>Pilih menu <strong>[1] Install &amp; Jalankan Background</strong> — script otomatis mengunduh <code>diagnode-agent.exe</code> dari server ke <code>C:\ProgramData\DiagNode\</code> dan mendaftarkannya sebagai background task saat startup Windows.</li>
+            <li>Dalam ~15 detik, PC Client otomatis muncul di menu <strong>Perangkat PC / Laptop</strong> dengan status <strong>UP</strong> dan <strong>Agent Ready</strong>.</li>
+            <li>Klik tombol <strong>Adopt</strong>, isi <strong>Nama Operator</strong> &amp; pilih <strong>Site / Group</strong> (Fakultas / Unit Kerja / Lembaga), lalu simpan.</li>
+            <li>Setelah di-Adopt, tombol <strong>Detail</strong> &amp; <strong>Log (Live Ping + Aktivitas Hardware/Software)</strong> langsung aktif.</li>
+          </ol>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// -------------------- Form & Action Handlers --------------------
+async function submitRegisterDevice(e) {
+  e.preventDefault();
+  const payload = {
+    operator_name: document.getElementById('regOperator').value,
+    device_type: document.getElementById('regType').value,
+    mac_address: document.getElementById('regMac').value,
+    static_ip: document.getElementById('regIp').value,
+    department: document.getElementById('regDept').value,
+    location: document.getElementById('regLoc').value,
+    network_block: document.getElementById('regSubnet').value,
+    notes: document.getElementById('regNotes').value,
+  };
+  try {
+    const dev = await fetchJSON('/api/devices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    showToast(`Perangkat ${dev.mac_address} berhasil didaftarkan!`, 'success');
+    await refreshAll(true);
+    navigate('detail', dev.mac_address);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function openEditModal(mac) {
+  const d = state.devices.find((x) => x.mac_address === mac);
+  if (!d) return;
+  document.getElementById('editMac').value = d.mac_address;
+  document.getElementById('editOperator').value = d.operator_name;
+  document.getElementById('editIp').value = d.static_ip;
+  const deptSel = document.getElementById('editDept');
+  deptSel.innerHTML = siteOptionsHtml(d.department);
+  deptSel.value = d.department;
+  document.getElementById('editLoc').value = d.location;
+  document.getElementById('editType').value = d.device_type;
+  document.getElementById('editSubnet').value = d.network_block;
+  document.getElementById('editNotes').value = d.notes || '';
+  document.getElementById('editModal').classList.remove('hidden');
+}
+
+// -------------------- Adopt Device Flow --------------------
+function openAdoptModal(mac) {
+  const d = state.devices.find((x) => x.mac_address === mac);
+  if (!d) return;
+  document.getElementById('adoptMac').value = d.mac_address;
+  document.getElementById('adoptHostname').value = d.latest_telemetry?.specs?.hostname || '-';
+  document.getElementById('adoptOperator').value = d.operator_name.startsWith('Agent Baru') ? '' : d.operator_name;
+  document.getElementById('adoptIp').value = d.last_reported_ip || d.static_ip;
+  const deptSel = document.getElementById('adoptDept');
+  deptSel.innerHTML = siteOptionsHtml('');
+  document.getElementById('adoptLoc').value = d.location === '-' ? '' : d.location;
+  document.getElementById('adoptType').value = d.device_type;
+  document.getElementById('adoptSubnet').value = d.network_block || state.networks[0]?.cidr || '192.168.10.0/24';
+  document.getElementById('adoptNotes').value = '';
+  document.getElementById('adoptModal').classList.remove('hidden');
+  if (window.feather) feather.replace();
+}
+
+function closeAdoptModal() {
+  document.getElementById('adoptModal').classList.add('hidden');
+}
+
+// -------------------- Real-time Ping & Agent Activity Log Modal --------------------
+function openLogModal(mac) {
+  const d = state.devices.find((x) => x.mac_address === mac);
+  if (!d) return;
+  state.logMac = mac;
+  state.pingLines = [];
+
+  const targetIp = d.last_reported_ip || d.static_ip;
+  const agentTxt = d.online && d.latest_telemetry
+    ? 'Agent Ready (Aktif)'
+    : d.latest_telemetry
+    ? 'Agent Offline (Terinstall)'
+    : 'Agent Belum Terinstall';
+
+  document.getElementById('logModalTitle').textContent = `Log & Live Ping — ${d.operator_name}`;
+  document.getElementById('logModalSubtitle').textContent =
+    `MAC: ${d.mac_address} | IP: ${targetIp} | ${agentTxt}`;
+  document.getElementById('pingConsole').textContent =
+    `Siap memantau PING ke ${targetIp}. Klik "Ping Sekali" atau "Mulai Auto-Ping (3 dtk)".`;
+  document.getElementById('pingLiveStatus').innerHTML = '';
+  document.getElementById('logModal').classList.remove('hidden');
+
+  loadDeviceLogs();
+  if (state.logRefreshTimer) clearInterval(state.logRefreshTimer);
+  state.logRefreshTimer = setInterval(() => {
+    if (state.logMac) loadDeviceLogs();
+  }, 5000);
+  if (window.feather) feather.replace();
+}
+
+function closeLogModal() {
+  if (state.autoPingTimer) {
+    clearInterval(state.autoPingTimer);
+    state.autoPingTimer = null;
+  }
+  if (state.logRefreshTimer) {
+    clearInterval(state.logRefreshTimer);
+    state.logRefreshTimer = null;
+  }
+  state.logMac = null;
+  const btn = document.getElementById('btnToggleAutoPing');
+  if (btn) btn.innerHTML = '<i data-feather="activity"></i> Mulai Auto-Ping (3 dtk)';
+  document.getElementById('logModal').classList.add('hidden');
+}
+
+function toggleAutoPing() {
+  const btn = document.getElementById('btnToggleAutoPing');
+  if (state.autoPingTimer) {
+    clearInterval(state.autoPingTimer);
+    state.autoPingTimer = null;
+    btn.className = 'btn btn-primary btn-sm';
+    btn.innerHTML = '<i data-feather="activity"></i> Mulai Auto-Ping (3 dtk)';
+    if (window.feather) feather.replace();
+    return;
+  }
+  btn.className = 'btn btn-danger-outline btn-sm';
+  btn.innerHTML = '<i data-feather="square"></i> Stop Auto-Ping';
+  if (window.feather) feather.replace();
+  runSinglePing();
+  state.autoPingTimer = setInterval(runSinglePing, 3000);
+}
+
+async function runSinglePing() {
+  if (!state.logMac) return;
+  try {
+    const res = await fetchJSON(`/api/devices/${encodeURIComponent(state.logMac)}/ping`, {
+      method: 'POST',
+    });
+    const ts = new Date(res.timestamp).toLocaleTimeString('id-ID');
+    const line = res.reachable
+      ? `[${ts}] OK  | ${res.ip} | latency=${res.latency_ms !== null ? res.latency_ms.toFixed(1) + ' ms' : '<1 ms'} | TTL=${res.ttl ?? '-'} | ${res.output_line}`
+      : `[${ts}] RTO | ${res.ip} | Request Timed Out / Unreachable`;
+    state.pingLines.unshift(line);
+    if (state.pingLines.length > 30) state.pingLines.pop();
+    document.getElementById('pingConsole').textContent = state.pingLines.join('\n');
+    document.getElementById('pingLiveStatus').innerHTML = res.reachable
+      ? `<span class="badge badge-high">PING OK (${res.latency_ms !== null ? res.latency_ms.toFixed(1) + ' ms' : '<1 ms'})</span>`
+      : `<span class="badge badge-emergency">PING TIMEOUT (RTO)</span>`;
+    loadDeviceLogs();
+  } catch (err) {
+    showToast(`Gagal ping: ${err.message}`, 'error');
+  }
+}
+
+async function loadDeviceLogs() {
+  if (!state.logMac) return;
+  try {
+    const logs = await fetchJSON(`/api/devices/${encodeURIComponent(state.logMac)}/logs?limit=60`);
+    const el = document.getElementById('agentLogConsole');
+    if (!logs.length) {
+      el.textContent = 'Belum ada catatan aktivitas agent untuk perangkat ini.';
+      return;
+    }
+    el.textContent = logs
+      .map((l) => {
+        const ts = new Date(l.timestamp).toLocaleTimeString('id-ID');
+        return `[${ts}] [${l.level.padEnd(5, ' ')}] [${l.category.padEnd(8, ' ')}] ${l.message}`;
+      })
+      .join('\n');
+  } catch (_) {}
+}
+
+async function submitAdoptDevice(e) {
+  e.preventDefault();
+  const mac = document.getElementById('adoptMac').value;
+  const payload = {
+    operator_name: document.getElementById('adoptOperator').value.trim(),
+    static_ip: document.getElementById('adoptIp').value.trim(),
+    department: document.getElementById('adoptDept').value,
+    location: document.getElementById('adoptLoc').value.trim(),
+    device_type: document.getElementById('adoptType').value,
+    network_block: document.getElementById('adoptSubnet').value.trim(),
+    notes: document.getElementById('adoptNotes').value.trim(),
+  };
+  try {
+    await fetchJSON(`/api/devices/${encodeURIComponent(mac)}/adopt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    closeAdoptModal();
+    showToast(`Perangkat ${mac} berhasil di-Adopt! Tombol Detail kini aktif.`, 'success');
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+// -------------------- View: Site / Group Management --------------------
+function filterBySite(siteName) {
+  state.filterDept = siteName;
+  navigate('devices');
+}
+
+function renderSites(root) {
+  const defaultCidr = state.networks[0]?.cidr || '192.168.10.0/24';
+
+  const cardsHtml = state.sites
+    .map((s) => {
+      const devs = state.devices.filter((d) => d.department === s.name);
+      const upCount = devs.filter((d) => d.online).length;
+      const downCount = devs.length - upCount;
+      const critCount = devs.filter((d) => d.overall_health?.category === 'emergency').length;
+      const catBadge =
+        s.category === 'Fakultas'
+          ? 'badge-primary'
+          : s.category === 'Lembaga'
+          ? 'badge-medium'
+          : 'badge-high';
+
+      return `
+        <div class="card">
+          <div class="card-body">
+            <div class="card-header-flex" style="margin-bottom:8px;">
+              <span class="badge ${catBadge}">${esc(s.category)} ${s.code ? `&bull; ${esc(s.code)}` : ''}</span>
+              ${
+                isAdmin()
+                  ? `<button class="btn btn-danger-outline btn-sm" onclick="deleteSite(${s.id}, '${esc(s.name)}')">Hapus</button>`
+                  : ''
+              }
+            </div>
+            <h4 style="font-size:16px;font-weight:600;margin-bottom:4px;">${esc(s.name)}</h4>
+            <p class="text-muted" style="font-size:12.5px;margin-bottom:12px;">${esc(s.description || 'Tidak ada deskripsi')}</p>
+            <div class="spec-row"><span class="spec-key">Subnet Default</span><span class="spec-val mono">${esc(s.default_subnet || '-')}</span></div>
+            <div class="spec-row"><span class="spec-key">Total Perangkat</span><span class="spec-val"><strong>${devs.length}</strong> unit</span></div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 14px;">
+              <span class="power-badge on"><span class="power-dot"></span> ${upCount} UP</span>
+              <span class="power-badge off"><span class="power-dot"></span> ${downCount} DOWN</span>
+              ${critCount > 0 ? `<span class="badge badge-emergency">${critCount} Darurat</span>` : ''}
+            </div>
+            <button class="btn btn-outline-primary btn-sm" style="width:100%;" onclick="filterBySite('${esc(s.name)}')">
+              Lihat Perangkat di Site Ini
+            </button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h3 class="page-title">Manajemen Site / Group (Fakultas, Unit Kerja &amp; Lembaga)</h3>
+        <p class="page-subtitle">Petakan perangkat PC &amp; Laptop berdasarkan Fakultas, Unit Kerja, atau Lembaga agar tidak tercampur</p>
+      </div>
+    </div>
+
+    ${
+      isAdmin()
+        ? `
+          <div class="card">
+            <div class="card-body">
+              <div class="card-title" style="margin-bottom:14px;"><i data-feather="plus-circle"></i> Tambah Site / Group Baru</div>
+              <form onsubmit="submitAddSite(event)">
+                <div class="form-grid-2">
+                  <div class="form-group">
+                    <label>Nama Site / Group *</label>
+                    <input type="text" id="siteName" class="form-control" placeholder="Contoh: Fakultas Ekonomi & Bisnis" required />
+                  </div>
+                  <div class="form-group">
+                    <label>Kategori *</label>
+                    <select id="siteCategory" class="form-control">
+                      <option value="Fakultas">Fakultas</option>
+                      <option value="Unit Kerja">Unit Kerja</option>
+                      <option value="Lembaga">Lembaga</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-grid-2">
+                  <div class="form-group">
+                    <label>Kode Singkat</label>
+                    <input type="text" id="siteCode" class="form-control mono" placeholder="Contoh: FEB" />
+                  </div>
+                  <div class="form-group">
+                    <label>Subnet Default (CIDR)</label>
+                    <input type="text" id="siteSubnet" class="form-control mono" value="${esc(defaultCidr)}" />
+                  </div>
+                </div>
+                <div class="form-group">
+                  <label>Deskripsi</label>
+                  <input type="text" id="siteDesc" class="form-control" placeholder="Contoh: Gedung D — Ruang Kuliah & Lab Akuntansi" />
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm">
+                  <i data-feather="save"></i> Simpan Site / Group
+                </button>
+              </form>
+            </div>
+          </div>
+        `
+        : ''
+    }
+
+    <div class="grid-3">
+      ${cardsHtml || '<p class="text-muted">Belum ada Site / Group terdaftar.</p>'}
+    </div>
+  `;
+}
+
+async function submitAddSite(e) {
+  e.preventDefault();
+  const payload = {
+    name: document.getElementById('siteName').value.trim(),
+    category: document.getElementById('siteCategory').value,
+    code: document.getElementById('siteCode').value.trim(),
+    default_subnet: document.getElementById('siteSubnet').value.trim(),
+    description: document.getElementById('siteDesc').value.trim(),
+  };
+  try {
+    const s = await fetchJSON('/api/sites', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    showToast(`Site / Group "${s.name}" berhasil ditambahkan!`, 'success');
+    await refreshAll(true, true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function deleteSite(id, name) {
+  if (!confirm(`Hapus Site / Group "${name}"?`)) return;
+  try {
+    await fetchJSON(`/api/sites/${id}`, { method: 'DELETE' });
+    showToast(`Site / Group "${name}" dihapus`, 'success');
+    await refreshAll(true, true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function closeEditModal() {
+  document.getElementById('editModal').classList.add('hidden');
+}
+
+async function submitEditDevice(e) {
+  e.preventDefault();
+  const mac = document.getElementById('editMac').value;
+  const payload = {
+    operator_name: document.getElementById('editOperator').value,
+    static_ip: document.getElementById('editIp').value,
+    department: document.getElementById('editDept').value,
+    location: document.getElementById('editLoc').value,
+    device_type: document.getElementById('editType').value,
+    network_block: document.getElementById('editSubnet').value,
+    notes: document.getElementById('editNotes').value,
+  };
+  try {
+    await fetchJSON(`/api/devices/${encodeURIComponent(mac)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    closeEditModal();
+    showToast('Data perangkat berhasil diperbarui', 'success');
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function triggerSimulate(mac) {
+  try {
+    await fetchJSON(`/api/devices/${encodeURIComponent(mac)}/simulate`, { method: 'POST' });
+    showToast('Diagnostik real-time berhasil dikirim ke server', 'success');
+    await refreshAll(true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function deleteDevice(mac) {
+  if (!confirm(`Hapus perangkat dengan MAC ${mac} dari server?`)) return;
+  try {
+    await fetchJSON(`/api/devices/${encodeURIComponent(mac)}`, { method: 'DELETE' });
+    showToast('Perangkat dihapus', 'success');
+    await refreshAll(true);
+    navigate('devices');
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function submitAddNetwork(e) {
+  e.preventDefault();
+  const payload = {
+    cidr: document.getElementById('netCidr').value,
+    description: document.getElementById('netDesc').value,
+    mikrotik_dhcp_server: document.getElementById('netDhcp').value || 'dhcp1',
+    gateway_ip: document.getElementById('netGw').value || '',
+  };
+  try {
+    await fetchJSON('/api/networks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    showToast('Blok IP berhasil ditambahkan', 'success');
+    await refreshAll(true, true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function deleteNetwork(id) {
+  try {
+    await fetchJSON(`/api/networks/${id}`, { method: 'DELETE' });
+    showToast('Blok IP dihapus', 'success');
+    await refreshAll(true, true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function copyMikrotikScript() {
+  navigator.clipboard.writeText(state.mikrotikScript || '');
+  showToast('Script MikroTik disalin ke clipboard!', 'success');
+}
+
+function downloadMikrotikScript() {
+  const blob = new Blob([state.mikrotikScript || ''], { type: 'text/plain;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'diagnode-mikrotik-static-leases.rsc';
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+// -------------------- View: User Management (Admin Only) --------------------
+function renderUsers(root) {
+  if (!isAdmin()) {
+    root.innerHTML = `<div class="card"><div class="card-body">Akses ditolak. Halaman Manajemen User khusus untuk <strong>Admin</strong>.</div></div>`;
+    return;
+  }
+
+  const rows = state.users
+    .map((u) => {
+      const roleBadge =
+        u.role === 'admin'
+          ? '<span class="badge badge-primary">Admin</span>'
+          : '<span class="badge badge-high">Teknisi</span>';
+      const statusBadge = u.active
+        ? '<span class="badge badge-high">Aktif</span>'
+        : '<span class="badge badge-emergency">Nonaktif</span>';
+      const isSelf = u.id === state.user?.id;
+      return `
+        <tr>
+          <td>
+            <div style="font-weight:500;">${esc(u.full_name)} ${isSelf ? '<span class="badge badge-neutral" style="margin-left:4px;">Anda</span>' : ''}</div>
+            <div class="mono text-muted" style="font-size:12px;">@${esc(u.username)}</div>
+          </td>
+          <td>${roleBadge}</td>
+          <td>${statusBadge}</td>
+          <td class="text-muted">${formatTimeAgo(u.last_login)}</td>
+          <td>
+            <div style="display:flex;gap:6px;">
+              <button class="btn btn-light btn-sm" onclick="openEditUserModal('${esc(u.id)}')">Edit / Reset PW</button>
+              ${
+                !isSelf
+                  ? `<button class="btn btn-danger-outline btn-sm" onclick="deleteUser('${esc(u.id)}', '${esc(u.username)}')">Hapus</button>`
+                  : ''
+              }
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h3 class="page-title">Manajemen User &amp; Hak Akses</h3>
+        <p class="page-subtitle">Kelola akun login aplikasi dengan role Admin dan Teknisi</p>
+      </div>
+    </div>
+
+    <div class="grid-12">
+      <div class="card col-5">
+        <div class="card-body">
+          <div class="card-title" style="margin-bottom:14px;"><i data-feather="user-plus"></i> Tambah User Baru</div>
+          <form onsubmit="submitCreateUser(event)">
+            <div class="form-group">
+              <label>Nama Lengkap *</label>
+              <input type="text" id="newUserFullName" class="form-control" placeholder="Contoh: Raka Pratama" required />
+            </div>
+            <div class="form-group">
+              <label>Username *</label>
+              <input type="text" id="newUserUsername" class="form-control mono" placeholder="Contoh: teknisi_lab1" minlength="3" required />
+            </div>
+            <div class="form-group">
+              <label>Password *</label>
+              <input type="password" id="newUserPassword" class="form-control" placeholder="Minimal 6 karakter" minlength="6" required />
+            </div>
+            <div class="form-group">
+              <label>Role Akses *</label>
+              <select id="newUserRole" class="form-control">
+                <option value="teknisi">Teknisi (Monitoring, Diagnosa &amp; Registrasi PC)</option>
+                <option value="admin">Admin (Akses Penuh + Manajemen User)</option>
+              </select>
+            </div>
+            <button type="submit" class="btn btn-primary">
+              <i data-feather="plus"></i> Tambah User
+            </button>
+          </form>
+        </div>
+      </div>
+
+      <div class="card col-7">
+        <div class="card-body">
+          <div class="card-header-flex">
+            <span class="card-title"><i data-feather="users"></i> Daftar User Terdaftar (${state.users.length})</span>
+          </div>
+          <div class="table-responsive">
+            <table class="noble-table">
+              <thead>
+                <tr>
+                  <th>Nama &amp; Username</th>
+                  <th>Role</th>
+                  <th>Status</th>
+                  <th>Login Terakhir</th>
+                  <th>Aksi</th>
+                </tr>
+              </thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+async function submitCreateUser(e) {
+  e.preventDefault();
+  const payload = {
+    full_name: document.getElementById('newUserFullName').value.trim(),
+    username: document.getElementById('newUserUsername').value.trim(),
+    password: document.getElementById('newUserPassword').value,
+    role: document.getElementById('newUserRole').value,
+  };
+  try {
+    const u = await fetchJSON('/api/users', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    showToast(`User @${u.username} (${u.role}) berhasil ditambahkan!`, 'success');
+    await refreshAll(true, true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function openEditUserModal(id) {
+  const u = state.users.find((x) => x.id === id);
+  if (!u) return;
+  document.getElementById('editUserId').value = u.id;
+  document.getElementById('editUserUsername').value = u.username;
+  document.getElementById('editUserFullName').value = u.full_name;
+  document.getElementById('editUserRole').value = u.role;
+  document.getElementById('editUserActive').value = String(u.active);
+  document.getElementById('editUserPassword').value = '';
+  document.getElementById('editUserModal').classList.remove('hidden');
+}
+
+function closeEditUserModal() {
+  document.getElementById('editUserModal').classList.add('hidden');
+}
+
+async function submitEditUser(e) {
+  e.preventDefault();
+  const id = document.getElementById('editUserId').value;
+  const pw = document.getElementById('editUserPassword').value.trim();
+  const payload = {
+    full_name: document.getElementById('editUserFullName').value.trim(),
+    role: document.getElementById('editUserRole').value,
+    active: document.getElementById('editUserActive').value === 'true',
+    password: pw.length ? pw : null,
+  };
+  try {
+    await fetchJSON(`/api/users/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    closeEditUserModal();
+    showToast('Data user berhasil diperbarui', 'success');
+    await refreshAll(true, true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function deleteUser(id, username) {
+  if (!confirm(`Hapus user @${username}?`)) return;
+  try {
+    await fetchJSON(`/api/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    showToast(`User @${username} dihapus`, 'success');
+    await refreshAll(true, true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+// -------------------- Bootstrap --------------------
+document.addEventListener('DOMContentLoaded', async () => {
+  const sidebar = document.getElementById('sidebar');
+  document.getElementById('mobileMenuBtn')?.addEventListener('click', () => sidebar.classList.toggle('open'));
+  document.getElementById('sidebarToggle')?.addEventListener('click', () => sidebar.classList.toggle('open'));
+
+  if (state.token) {
+    try {
+      const me = await fetchJSON('/api/auth/me');
+      state.user = me;
+      showMainApp();
+      await startAuthenticatedSession();
+      return;
+    } catch (_) {
+      localStorage.removeItem('diagnode_token');
+      state.token = null;
+    }
+  }
+  showLoginScreen('');
+});

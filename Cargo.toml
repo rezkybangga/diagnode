@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/diagnode-shared",
+    "crates/diagnode-server",
+    "crates/diagnode-agent",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+authors = ["DiagNode Team"]
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.10", features = ["v4", "serde"] }
+tokio = { version = "1.40", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ipnet = "2.10"

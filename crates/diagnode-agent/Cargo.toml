@@ -1,0 +1,16 @@
+[package]
+name = "diagnode-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+diagnode-shared = { path = "../diagnode-shared" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sysinfo = "0.31"
