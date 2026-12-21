@@ -263,9 +263,16 @@ async fn serve_agent_binary() -> Response {
 async fn serve_install_ps1(
     State(state): State<AppState>,
     Host(host): Host,
+    headers: axum::http::HeaderMap,
     Query(q): Query<InstallScriptQuery>,
 ) -> Response {
-    let server_url = format!("http://{host}");
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or("http").trim())
+        .filter(|s| *s == "https" || *s == "http")
+        .unwrap_or("http");
+    let server_url = format!("{scheme}://{host}");
     let default_subnet = state
         .db
         .list_networks()
