@@ -233,9 +233,11 @@ async fn api_health() -> impl IntoResponse {
 async fn serve_agent_binary() -> Response {
     let candidates = [
         std::env::var("DIAGNODE_AGENT_BIN").unwrap_or_default(),
-        "target/release/diagnode-agent.exe".to_string(),
-        "target/debug/diagnode-agent.exe".to_string(),
+        "/app/diagnode-agent.exe".to_string(),
         "diagnode-agent.exe".to_string(),
+        "target/release/diagnode-agent.exe".to_string(),
+        "target/x86_64-pc-windows-gnu/release/diagnode-agent.exe".to_string(),
+        "target/debug/diagnode-agent.exe".to_string(),
     ];
 
     for path in candidates.iter().filter(|p| !p.is_empty()) {
@@ -256,7 +258,7 @@ async fn serve_agent_binary() -> Response {
 
     err_response(
         StatusCode::NOT_FOUND,
-        "File diagnode-agent.exe belum ditemukan di server. Jalankan 'cargo build --release -p diagnode-agent' terlebih dahulu di PC server.",
+        "File diagnode-agent.exe belum ditemukan di server. Pastikan image Docker terbaru sudah di-build atau upload diagnode-agent.exe ke /app/diagnode-agent.exe.",
     )
 }
 
@@ -287,52 +289,75 @@ async fn serve_install_ps1(
 
     let script = format!(
         r#"# ============================================================================
-# DiagNode Agent — Interactive PowerShell Installer
+# DiagNode Agent — Interactive PowerShell Installer (PS 5.1 & PS 7 Compatible)
 # ============================================================================
-$ServerUrl  = "{server_url}"
-$Subnet     = "{subnet}"
-$Interval   = {interval}
-$TaskName   = "DiagNodeAgent"
-$InstallDir = "C:\ProgramData\DiagNode"
-$TargetExe  = Join-Path $InstallDir "diagnode-agent.exe"
+$ErrorActionPreference = "Stop"
+$ProgressPreference    = "SilentlyContinue"
+try {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 }} catch {{}}
+
+$ServerUrl   = "{server_url}"
+$Subnet      = "{subnet}"
+$Interval    = {interval}
+$TaskName    = "DiagNodeAgent"
 $DownloadUrl = "$ServerUrl/download/diagnode-agent.exe"
 
 function Test-IsAdmin {{
-    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
-    $p  = New-Object Security.Principal.WindowsPrincipal($id)
-    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    try {{
+        $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $p  = New-Object Security.Principal.WindowsPrincipal($id)
+        return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    }} catch {{
+        return $false
+    }}
 }}
+
+$IsAdmin    = Test-IsAdmin
+$InstallDir = if ($IsAdmin) {{ "C:\ProgramData\DiagNode" }} else {{ Join-Path $env:LOCALAPPDATA "DiagNode" }}
+$TargetExe  = Join-Path $InstallDir "diagnode-agent.exe"
 
 function Download-Agent {{
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     Write-Host "  Mengunduh diagnode-agent.exe dari $DownloadUrl ..." -ForegroundColor Cyan
     Get-Process -Name "diagnode-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 400
+    Start-Sleep -Milliseconds 500
     Invoke-WebRequest -Uri $DownloadUrl -OutFile $TargetExe -UseBasicParsing
-    Write-Host "  Download selesai -> $TargetExe" -ForegroundColor Green
+    if (-not (Test-Path $TargetExe) -or ((Get-Item $TargetExe).Length -lt 100000)) {{
+        throw "File diagnode-agent.exe yang diunduh tidak valid atau tidak ditemukan di server ($DownloadUrl)."
+    }}
+    Write-Host "  [OK] Download selesai -> $TargetExe" -ForegroundColor Green
 }}
 
 function Install-DiagNodeAgent {{
-    if (-not (Test-IsAdmin)) {{
-        Write-Host "`n  [!] Harap jalankan PowerShell sebagai Administrator untuk install background service." -ForegroundColor Red
-        return
-    }}
     Download-Agent
-    $ArgsStr  = "--server $ServerUrl --subnet $Subnet --interval $Interval"
+    $ArgsStr  = "--server $ServerUrl --subnet $Subnet --interval $Interval --allow-any-subnet"
     $Action   = New-ScheduledTaskAction -Execute $TargetExe -Argument $ArgsStr -WorkingDirectory $InstallDir
-    $Trigger  = New-ScheduledTaskTrigger -AtStartup
     $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 0)
-    $Principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-    Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
-    Start-ScheduledTask -TaskName $TaskName
-    Write-Host "`n  [OK] DiagNode Agent terpasang & berjalan otomatis di background!" -ForegroundColor Green
+
+    if ($IsAdmin) {{
+        $Trigger   = New-ScheduledTaskTrigger -AtStartup
+        $Principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+        Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
+        try {{ Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop }} catch {{}}
+    }} else {{
+        $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+        Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
+        try {{ Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop }} catch {{}}
+    }}
+
+    Start-Sleep -Seconds 1
+    if (-not (Get-Process -Name "diagnode-agent" -ErrorAction SilentlyContinue)) {{
+        Start-Process -FilePath $TargetExe -ArgumentList $ArgsStr -WorkingDirectory $InstallDir -WindowStyle Hidden
+    }}
+
+    Write-Host "`n  [OK] DiagNode Agent terpasang & berjalan aktif di background!" -ForegroundColor Green
+    Write-Host "  Mode  : $(if ($IsAdmin) {{ 'Administrator (SYSTEM Startup)' }} else {{ 'User Logon Background' }})" -ForegroundColor Gray
     Write-Host "  Buka Dashboard $ServerUrl -> menu Perangkat PC / Laptop -> klik Adopt." -ForegroundColor Gray
 }}
 
 function Test-DiagNodeOnce {{
     if (-not (Test-Path $TargetExe)) {{ Download-Agent }}
     Write-Host "`n  Menjalankan pengecekan & kirim telemetry sekali ke $ServerUrl ...`n" -ForegroundColor Cyan
-    & $TargetExe --server $ServerUrl --subnet $Subnet --interval $Interval --once
+    & $TargetExe --server $ServerUrl --subnet $Subnet --interval $Interval --allow-any-subnet --once
 }}
 
 function Show-AgentStatus {{
@@ -346,26 +371,23 @@ function Show-AgentStatus {{
 }}
 
 function Restart-DiagNodeAgent {{
-    if (-not (Test-IsAdmin)) {{
-        Write-Host "`n  [!] Harap jalankan PowerShell sebagai Administrator." -ForegroundColor Red
-        return
-    }}
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     Get-Process -Name "diagnode-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 500
-    Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    try {{ Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop }} catch {{}}
+    Start-Sleep -Seconds 1
+    if (-not (Get-Process -Name "diagnode-agent" -ErrorAction SilentlyContinue) -and (Test-Path $TargetExe)) {{
+        $ArgsStr = "--server $ServerUrl --subnet $Subnet --interval $Interval --allow-any-subnet"
+        Start-Process -FilePath $TargetExe -ArgumentList $ArgsStr -WorkingDirectory $InstallDir -WindowStyle Hidden
+    }}
     Write-Host "`n  [OK] DiagNode Agent telah di-restart." -ForegroundColor Green
 }}
 
 function Uninstall-DiagNodeAgent {{
-    if (-not (Test-IsAdmin)) {{
-        Write-Host "`n  [!] Harap jalankan PowerShell sebagai Administrator." -ForegroundColor Red
-        return
-    }}
     Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
     Get-Process -Name "diagnode-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 400
+    Start-Sleep -Milliseconds 500
     Remove-Item $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
     Write-Host "`n  [OK] DiagNode Agent berhasil dihapus dari PC ini." -ForegroundColor Yellow
 }}

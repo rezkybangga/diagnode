@@ -1519,7 +1519,7 @@ function getAgentInstallOneLiner() {
   const serverUrl = (document.getElementById('agentServerUrl')?.value || window.location.origin).trim().replace(/\/+$/, '');
   const subnet = (document.getElementById('agentSubnetSelect')?.value || state.networks[0]?.cidr || '10.10.10.0/24').trim();
   const interval = parseInt(document.getElementById('agentIntervalInput')?.value || '15', 10) || 15;
-  return `irm "${serverUrl}/install.ps1?subnet=${encodeURIComponent(subnet)}&interval=${interval}" | iex`;
+  return `irm "${serverUrl}/install.ps1?subnet=${subnet}&interval=${interval}" | iex`;
 }
 
 function updateAgentCommandPreview() {
@@ -1582,7 +1582,7 @@ function renderAgentGuide(root) {
   const subnetOpts = state.networks.length
     ? state.networks.map((n) => `<option value="${esc(n.cidr)}">${esc(n.cidr)} — ${esc(n.description)}</option>`).join('')
     : `<option value="10.10.10.0/24">10.10.10.0/24</option>`;
-  const initialCmd = `irm "${serverUrl}/install.ps1?subnet=${encodeURIComponent(defaultCidr)}&interval=15" | iex`;
+  const initialCmd = `irm "${serverUrl}/install.ps1?subnet=${defaultCidr}&interval=15" | iex`;
 
   root.innerHTML = `
     <div class="page-header">
