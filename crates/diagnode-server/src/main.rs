@@ -178,6 +178,7 @@ async fn main() {
         .route("/devices/:mac/ping", post(api_device_ping))
         .route("/devices/:mac/adopt", post(api_adopt_device))
         .route("/devices/:mac/forget", post(api_forget_device))
+        .route("/devices/:mac/probe", post(api_probe_infra_device))
         .route("/devices/:mac/simulate", post(api_simulate_device))
         .route("/sites", get(api_list_sites).post(api_add_site))
         .route("/sites/:id", delete(api_delete_site))
@@ -824,6 +825,86 @@ async fn api_delete_site(
         Ok(0) => err_response(StatusCode::NOT_FOUND, "Site / Group tidak ditemukan"),
         Ok(_) => Json(serde_json::json!({ "deleted": true })).into_response(),
         Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn api_probe_infra_device(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Path(mac): Path<String>,
+) -> Response {
+    let device = match state.db.get_device_by_mac(&mac) {
+        Ok(Some(d)) => d,
+        Ok(None) => return err_response(StatusCode::NOT_FOUND, "Perangkat tidak ditemukan"),
+        Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let target_ip_str = device
+        .last_reported_ip
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&device.static_ip)
+        .trim()
+        .to_string();
+
+    let Ok(valid_ip) = target_ip_str.parse::<std::net::IpAddr>() else {
+        return err_response(StatusCode::BAD_REQUEST, "Alamat IP perangkat tidak valid");
+    };
+    let ip_arg = valid_ip.to_string();
+
+    let (ping_res, open_ports) = tokio::task::spawn_blocking(move || {
+        let p = run_single_icmp_ping(&ip_arg);
+        let candidate_ports: [u16; 6] = [22, 80, 443, 8291, 8080, 8443];
+        let mut open = Vec::new();
+        for port in candidate_ports {
+            let addr = std::net::SocketAddr::new(valid_ip, port);
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(450)).is_ok() {
+                open.push(port);
+            }
+        }
+        (p, open)
+    })
+    .await
+    .unwrap_or_else(|_| {
+        (
+            PingResult {
+                ip: target_ip_str.clone(),
+                reachable: false,
+                latency_ms: None,
+                ttl: None,
+                output_line: "Probe error".to_string(),
+                timestamp: chrono::Utc::now(),
+            },
+            vec![],
+        )
+    });
+
+    let reachable = ping_res.reachable || !open_ports.is_empty();
+    let payload = seed::build_infra_telemetry(
+        &device.mac_address,
+        &target_ip_str,
+        &device.network_block,
+        &device.device_type,
+        &device.operator_name,
+        &device.notes,
+        reachable,
+        ping_res.latency_ms,
+        open_ports,
+    );
+
+    match state.db.ingest_telemetry(payload) {
+        Ok((updated, health)) => {
+            let _ = state.events_tx.send(
+                serde_json::json!({
+                    "type": "telemetry",
+                    "mac": updated.mac_address,
+                    "score": health.score
+                })
+                .to_string(),
+            );
+            Json(updated).into_response()
+        }
+        Err(msg) => err_response(StatusCode::INTERNAL_SERVER_ERROR, msg),
     }
 }
 

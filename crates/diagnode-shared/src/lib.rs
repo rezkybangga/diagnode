@@ -36,6 +36,9 @@ pub fn ip_in_cidr(ip_str: &str, cidr_str: &str) -> bool {
 pub enum DeviceType {
     Pc,
     Laptop,
+    AccessPoint,
+    SwitchManage,
+    Router,
 }
 
 impl DeviceType {
@@ -43,14 +46,27 @@ impl DeviceType {
         match self {
             DeviceType::Pc => "pc",
             DeviceType::Laptop => "laptop",
+            DeviceType::AccessPoint => "access_point",
+            DeviceType::SwitchManage => "switch_manage",
+            DeviceType::Router => "router",
         }
     }
 
     pub fn from_str_lossy(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "laptop" | "notebook" => DeviceType::Laptop,
+            "access_point" | "accesspoint" | "ap" | "unifi" => DeviceType::AccessPoint,
+            "switch_manage" | "switch" | "switch_managed" => DeviceType::SwitchManage,
+            "router" | "mikrotik" => DeviceType::Router,
             _ => DeviceType::Pc,
         }
+    }
+
+    pub fn is_network_infra(&self) -> bool {
+        matches!(
+            self,
+            DeviceType::AccessPoint | DeviceType::SwitchManage | DeviceType::Router
+        )
     }
 }
 
@@ -395,6 +411,27 @@ pub struct NetworkDiag {
     pub detail: String,            // Human-readable diagnostic note
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct InfraDiag {
+    pub vendor: String,             // e.g. "Ubiquiti UniFi", "MikroTik", "TP-Link Omada", "Cisco"
+    pub model: String,              // e.g. "U6-Pro", "CRS326-24G-2S+", "RB5009UG+S+"
+    pub firmware_version: String,   // e.g. "6.6.77", "RouterOS 7.16.1"
+    pub ping_latency_ms: Option<f32>,
+    pub reachable: bool,
+    pub open_ports: Vec<u16>,       // e.g. [22, 80, 443, 8291]
+    pub uplink_speed_mbps: u64,     // e.g. 1000, 2500, 100
+    pub uplink_label: String,       // e.g. "1 Gbps (Gigabit)", "100 Mbps"
+    pub active_clients: u32,        // WiFi clients for AP / active leases for Router / active ports for Switch
+    pub total_ports: u32,           // Switch/Router total ports (0 for AP)
+    pub poe_watts: f32,             // PoE power draw (W)
+    pub wifi_channel: String,       // e.g. "Ch 36 (5 GHz) / Ch 6 (2.4 GHz)" for AP
+    pub board_temp_c: f32,
+    pub cpu_usage_pct: f32,
+    pub memory_usage_pct: f32,
+    pub voltage_v: f32,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryPayload {
     pub mac_address: String,
@@ -413,6 +450,8 @@ pub struct TelemetryPayload {
     pub mobo_diag: MoboDiag,
     #[serde(default)]
     pub network_diag: Option<NetworkDiag>,
+    #[serde(default)]
+    pub infra_diag: Option<InfraDiag>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

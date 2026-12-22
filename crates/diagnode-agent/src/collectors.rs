@@ -1031,5 +1031,6 @@ pub fn collect_full_telemetry(
         },
         mobo_diag,
         network_diag,
+        infra_diag: None,
     }
 }

@@ -58,7 +58,7 @@ function destroyCharts() {
 }
 
 function healthBadge(health) {
-  if (!health) return '<span class="badge badge-neutral">Menunggu Agent</span>';
+  if (!health) return '<span class="badge badge-neutral">Menunggu</span>';
   const map = {
     high_performance: ['badge-high', 'High Performance (Aman)'],
     medium_performance: ['badge-medium', 'Medium Performance'],
@@ -68,6 +68,115 @@ function healthBadge(health) {
   const [cls, label] = map[health.category] || ['badge-neutral', health.label];
   return `<span class="badge ${cls}">${health.score}% &bull; ${label}</span>`;
 }
+
+function healthPercentBadge(health) {
+  if (!health) return '<span class="badge badge-neutral" title="Menunggu data">-</span>';
+  const map = {
+    high_performance: ['badge-high', 'High Performance (Aman)'],
+    medium_performance: ['badge-medium', 'Medium Performance'],
+    low_performance: ['badge-low', 'Low Performance'],
+    emergency: ['badge-emergency', 'DARURAT'],
+  };
+  const [cls, label] = map[health.category] || ['badge-neutral', health.label];
+  return `<span class="badge ${cls}" style="font-weight:700;min-width:46px;justify-content:center;" title="${esc(label)}">${health.score}%</span>`;
+}
+
+function deviceTypeBadge(type) {
+  switch (type) {
+    case 'laptop':
+      return '<span class="badge badge-primary">Laptop</span>';
+    case 'access_point':
+      return '<span class="badge badge-high">Access Point</span>';
+    case 'switch_manage':
+      return '<span class="badge badge-medium">Switch Manage</span>';
+    case 'router':
+      return '<span class="badge badge-primary">Router</span>';
+    default:
+      return '<span class="badge badge-neutral">PC</span>';
+  }
+}
+
+function isNetworkInfraType(type) {
+  return type === 'access_point' || type === 'switch_manage' || type === 'router';
+}
+
+function closeActionMenu() {
+  document.getElementById('floatingActionMenu')?.remove();
+}
+
+function openActionMenu(event, mac) {
+  event.stopPropagation();
+  const existing = document.getElementById('floatingActionMenu');
+  if (existing && existing.dataset.mac === mac) {
+    existing.remove();
+    return;
+  }
+  closeActionMenu();
+
+  const d = state.devices.find((x) => x.mac_address === mac);
+  if (!d) return;
+  const isAdopted = d.adopted !== false;
+  const isInfra = isNetworkInfraType(d.device_type);
+
+  const menu = document.createElement('div');
+  menu.id = 'floatingActionMenu';
+  menu.className = 'action-menu';
+  menu.dataset.mac = mac;
+
+  menu.innerHTML = `
+    ${
+      !isAdopted
+        ? `<button class="action-menu-item success" onclick="closeActionMenu(); openAdoptModal('${esc(mac)}')">
+             &#10003; Adopt Perangkat
+           </button>
+           <button class="action-menu-item" disabled title="Lakukan Adopt terlebih dahulu">
+             &#128269; Detail Diagnostik
+           </button>`
+        : `<button class="action-menu-item" disabled title="Perangkat sudah di-adopt">
+             &#10003; Adopted
+           </button>
+           <button class="action-menu-item" onclick="closeActionMenu(); navigate('detail', '${esc(mac)}')">
+             &#128269; Detail Diagnostik
+           </button>`
+    }
+    ${
+      isInfra
+        ? `<button class="action-menu-item" onclick="closeActionMenu(); triggerProbe('${esc(mac)}')">
+             &#9889; Cek Kesehatan (Probe)
+           </button>`
+        : ''
+    }
+    <button class="action-menu-item" onclick="closeActionMenu(); openLogModal('${esc(mac)}')">
+      &#128225; Log &amp; Live Ping
+    </button>
+    <button class="action-menu-item" onclick="closeActionMenu(); openEditModal('${esc(mac)}')">
+      &#9998; Edit Data / IP
+    </button>
+    <div class="action-menu-sep"></div>
+    <button class="action-menu-item danger" onclick="closeActionMenu(); forgetDevice('${esc(mac)}', '${esc(d.operator_name)}')">
+      &#10005; Forget (Unbind)
+    </button>
+  `;
+
+  document.body.appendChild(menu);
+  const rect = event.currentTarget.getBoundingClientRect();
+  const menuW = menu.offsetWidth || 180;
+  const menuH = menu.offsetHeight || 190;
+  let left = rect.right - menuW;
+  let top = rect.bottom + 4;
+  if (left < 8) left = 8;
+  if (top + menuH > window.innerHeight - 8) {
+    top = Math.max(8, rect.top - menuH - 4);
+  }
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.action-dropdown') && !e.target.closest('#floatingActionMenu')) {
+    closeActionMenu();
+  }
+});
 
 function scoreColorClass(score) {
   if (score >= 80) return 'bg-high';
@@ -349,7 +458,7 @@ function navigate(view, mac = null) {
 
 function handleGlobalSearch(val) {
   state.searchQuery = val.trim().toLowerCase();
-  if (state.view === 'dashboard' || state.view === 'devices' || state.view === 'alerts') {
+  if (['dashboard', 'devices', 'access_points', 'network_devices', 'alerts'].includes(state.view)) {
     renderCurrentView();
   }
 }
@@ -386,10 +495,13 @@ function filteredDevices(extraOnlyAlerts = false) {
 }
 
 function renderCurrentView() {
+  closeActionMenu();
   destroyCharts();
   const root = document.getElementById('appContent');
   if (state.view === 'dashboard') renderDashboard(root);
   else if (state.view === 'devices') renderDevices(root);
+  else if (state.view === 'access_points') renderAccessPoints(root);
+  else if (state.view === 'network_devices') renderNetworkDevices(root);
   else if (state.view === 'detail') renderDeviceDetail(root);
   else if (state.view === 'register') renderRegister(root);
   else if (state.view === 'sites') renderSites(root);
@@ -658,9 +770,7 @@ function renderDeviceTableHtml(list) {
             <div class="text-muted" style="font-size:12px;">${esc(d.department)} &bull; ${esc(d.location)}</div>
           </td>
           <td>
-            <span class="badge ${d.device_type === 'laptop' ? 'badge-primary' : 'badge-neutral'}">
-              ${d.device_type === 'laptop' ? 'Laptop' : 'PC'}
-            </span>
+            ${deviceTypeBadge(d.device_type)}
             <div class="mono" style="margin-top:3px;">${esc(t?.specs?.hostname || 'Belum lapor')}</div>
           </td>
           <td>
@@ -676,38 +786,11 @@ function renderDeviceTableHtml(list) {
           <td>${memStatus}</td>
           <td>${batInfo}</td>
           <td>${netInfo}</td>
+          <td>${healthPercentBadge(h)}</td>
           <td>
-            ${healthBadge(h)}
-            ${
-              h
-                ? `<div class="progress" style="margin-top:5px;">
-                     <div class="progress-bar ${scoreColorClass(h.score)}" style="width:${h.score}%"></div>
-                   </div>`
-                : ''
-            }
-          </td>
-          <td>
-            <div style="display:flex;gap:6px;flex-wrap:nowrap;">
-              ${
-                !isAdopted
-                  ? `<button class="btn btn-success btn-sm" onclick="openAdoptModal('${esc(d.mac_address)}')">
-                       Adopt
-                     </button>
-                     <button class="btn btn-outline-primary btn-sm btn-dimmed" disabled title="Lakukan Adopt terlebih dahulu">
-                       Detail
-                     </button>`
-                  : `<button class="btn btn-light btn-sm btn-dimmed" disabled title="Perangkat sudah di-adopt">
-                       Adopted
-                     </button>
-                     <button class="btn btn-outline-primary btn-sm" onclick="navigate('detail', '${esc(d.mac_address)}')">
-                       Detail
-                     </button>`
-              }
-              <button class="btn btn-light btn-sm" onclick="openLogModal('${esc(d.mac_address)}')" title="Lihat Ping Real-time &amp; Log Aktivitas Agent">
-                Log
-              </button>
-              <button class="btn btn-danger-outline btn-sm" onclick="forgetDevice('${esc(d.mac_address)}', '${esc(d.operator_name)}')" title="Forget / Unbind perangkat agar tidak lagi dimonitor">
-                Forget
+            <div class="action-dropdown">
+              <button type="button" class="btn btn-outline-primary btn-sm" onclick="openActionMenu(event, '${esc(d.mac_address)}')">
+                Aksi &#9662;
               </button>
             </div>
           </td>
@@ -732,7 +815,7 @@ function renderDeviceTableHtml(list) {
             <th>MemTest</th>
             <th>Baterai</th>
             <th>Jaringan</th>
-            <th>Kesehatan Total</th>
+            <th>Kesehatan</th>
             <th>Aksi</th>
           </tr>
         </thead>
@@ -742,25 +825,25 @@ function renderDeviceTableHtml(list) {
   `;
 }
 
-// -------------------- View: Devices List --------------------
+// -------------------- View: Devices List (PC & Laptop) --------------------
 function renderDevices(root) {
   const siteNames = [
     ...new Set([...state.sites.map((s) => s.name), ...state.devices.map((d) => d.department)]),
   ].sort();
-  const list = filteredDevices();
+  const list = filteredDevices().filter((d) => d.device_type === 'pc' || d.device_type === 'laptop');
 
   root.innerHTML = `
     <div class="page-header">
       <div>
-        <h3 class="page-title">Daftar Perangkat PC &amp; Laptop</h3>
-        <p class="page-subtitle">Filter berdasarkan Site / Group (Fakultas, Unit Kerja, Lembaga), status device UP/DOWN, atau kategori kesehatan</p>
+        <h3 class="page-title">Monitoring PC &amp; Laptop</h3>
+        <p class="page-subtitle">Daftar khusus komputer desktop &amp; laptop yang dipantau DiagNode Agent</p>
       </div>
       <div class="header-actions">
         <button class="btn btn-light" onclick="navigate('sites')">
           <i data-feather="map-pin"></i> Kelola Site / Group
         </button>
-        <button class="btn btn-primary" onclick="navigate('register')">
-          <i data-feather="plus"></i> Daftarkan Perangkat Baru
+        <button class="btn btn-primary" onclick="state.defaultRegisterType='pc'; navigate('register')">
+          <i data-feather="plus"></i> Daftarkan Perangkat
         </button>
       </div>
     </div>
@@ -783,7 +866,7 @@ function renderDevices(root) {
           </select>
 
           <select class="form-control" style="max-width:160px;" onchange="state.filterType=this.value; renderCurrentView();">
-            <option value="all" ${state.filterType === 'all' ? 'selected' : ''}>Semua Tipe</option>
+            <option value="all" ${state.filterType === 'all' ? 'selected' : ''}>PC &amp; Laptop</option>
             <option value="pc" ${state.filterType === 'pc' ? 'selected' : ''}>PC Desktop</option>
             <option value="laptop" ${state.filterType === 'laptop' ? 'selected' : ''}>Laptop</option>
           </select>
@@ -798,6 +881,239 @@ function renderDevices(root) {
       </div>
     </div>
   `;
+}
+
+// -------------------- View: Access Point (UniFi & lainnya) --------------------
+function renderAccessPoints(root) {
+  const list = state.devices.filter((d) => {
+    if (d.device_type !== 'access_point') return false;
+    if (state.filterDept !== 'all' && d.department !== state.filterDept) return false;
+    if (state.searchQuery) {
+      const hay = `${d.operator_name} ${d.mac_address} ${d.static_ip} ${d.department} ${d.location} ${d.notes}`.toLowerCase();
+      if (!hay.includes(state.searchQuery)) return false;
+    }
+    return true;
+  });
+
+  const rows = list
+    .map((d) => {
+      const t = d.latest_telemetry;
+      const inf = t?.infra_diag;
+      const h = d.overall_health;
+      const vendorModel = inf ? `${esc(inf.vendor)} ${esc(inf.model)}` : esc(d.notes || 'Access Point');
+      const uplink = inf
+        ? `<span class="badge ${inf.uplink_speed_mbps >= 1000 ? 'badge-high' : 'badge-medium'}">${esc(inf.uplink_label)}</span>`
+        : '-';
+      const latency = inf?.ping_latency_ms != null ? `${inf.ping_latency_ms.toFixed(1)} ms` : '-';
+      const clientsCh = inf
+        ? `<strong>${inf.active_clients}</strong> client<div class="text-muted" style="font-size:11px;">${esc(inf.wifi_channel || '-')}</div>`
+        : '-';
+      const tempPoe = inf
+        ? `${inf.board_temp_c.toFixed(0)}°C &bull; ${inf.poe_watts > 0 ? `${inf.poe_watts.toFixed(1)}W PoE` : 'DC'}`
+        : '-';
+
+      return `
+        <tr>
+          <td>
+            ${powerStatusBadge(d.online)}
+            <div class="text-muted" style="font-size:11px;margin-top:3px;">${formatTimeAgo(d.last_seen)}</div>
+          </td>
+          <td>
+            <div style="font-weight:500;color:var(--text-main);">${esc(d.operator_name)}</div>
+            <div class="text-muted" style="font-size:12px;">${esc(d.department)} &bull; ${esc(d.location)}</div>
+          </td>
+          <td>
+            <div style="font-weight:500;">${vendorModel}</div>
+            <div class="mono text-muted" style="font-size:11px;">FW: ${esc(inf?.firmware_version || '-')}</div>
+          </td>
+          <td>
+            <div class="mono">${esc(d.mac_address)}</div>
+            <div class="mono text-muted" style="font-size:11.5px;">IP: ${esc(d.static_ip)}</div>
+          </td>
+          <td>${uplink}<div class="text-muted mono" style="font-size:11px;margin-top:2px;">Ping: ${latency}</div></td>
+          <td>${clientsCh}</td>
+          <td>${tempPoe}</td>
+          <td>${healthPercentBadge(h)}</td>
+          <td>
+            <div class="action-dropdown">
+              <button type="button" class="btn btn-outline-primary btn-sm" onclick="openActionMenu(event, '${esc(d.mac_address)}')">
+                Aksi &#9662;
+              </button>
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h3 class="page-title">Monitoring Access Point (UniFi &amp; Merek Lainnya)</h3>
+        <p class="page-subtitle">Pemantauan agentless kondisi Access Point (UP/DOWN, Ping, Uplink Gigabit, Client, Suhu &amp; PoE)</p>
+      </div>
+      <div class="header-actions">
+        <button class="btn btn-primary" onclick="state.defaultRegisterType='access_point'; navigate('register')">
+          <i data-feather="plus"></i> Tambah Access Point
+        </button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-body">
+        ${
+          list.length
+            ? `<div class="table-responsive">
+                 <table class="noble-table">
+                   <thead>
+                     <tr>
+                       <th>Status Device</th>
+                       <th>Nama AP / Site Group</th>
+                       <th>Vendor &amp; Model</th>
+                       <th>MAC &amp; IP Static</th>
+                       <th>Uplink &amp; Ping</th>
+                       <th>Client / Channel</th>
+                       <th>Suhu / PoE</th>
+                       <th>Kesehatan</th>
+                       <th>Aksi</th>
+                     </tr>
+                   </thead>
+                   <tbody>${rows}</tbody>
+                 </table>
+               </div>`
+            : `<p class="text-muted" style="text-align:center;padding:28px 0;">
+                 Belum ada Access Point terdaftar. Klik <strong>+ Tambah Access Point</strong> untuk mendaftarkan UniFi atau AP lainnya.
+               </p>`
+        }
+      </div>
+    </div>
+  `;
+}
+
+// -------------------- View: Switch Manage & Router (MikroTik, Cisco, dll.) --------------------
+function renderNetworkDevices(root) {
+  const list = state.devices.filter((d) => {
+    if (d.device_type !== 'switch_manage' && d.device_type !== 'router') return false;
+    if (state.filterDept !== 'all' && d.department !== state.filterDept) return false;
+    if (state.searchQuery) {
+      const hay = `${d.operator_name} ${d.mac_address} ${d.static_ip} ${d.department} ${d.location} ${d.notes}`.toLowerCase();
+      if (!hay.includes(state.searchQuery)) return false;
+    }
+    return true;
+  });
+
+  const rows = list
+    .map((d) => {
+      const t = d.latest_telemetry;
+      const inf = t?.infra_diag;
+      const h = d.overall_health;
+      const vendorModel = inf ? `${esc(inf.vendor)} ${esc(inf.model)}` : esc(d.notes || '-');
+      const uplink = inf
+        ? `<span class="badge ${inf.uplink_speed_mbps >= 1000 ? 'badge-high' : 'badge-medium'}">${esc(inf.uplink_label)}</span>`
+        : '-';
+      const latency = inf?.ping_latency_ms != null ? `${inf.ping_latency_ms.toFixed(1)} ms` : '-';
+      const portsSummary = inf
+        ? d.device_type === 'switch_manage'
+          ? `<strong>${inf.active_clients}/${inf.total_ports}</strong> Port UP`
+          : `<strong>${inf.active_clients}</strong> Active Leases`
+        : '-';
+      const openPorts = inf && inf.open_ports.length
+        ? inf.open_ports.map((p) => `<span class="badge badge-neutral mono" style="margin:1px;">${p}</span>`).join(' ')
+        : '<span class="text-muted">-</span>';
+      const cpuTemp = inf
+        ? `CPU ${inf.cpu_usage_pct.toFixed(0)}% &bull; ${inf.board_temp_c.toFixed(0)}°C`
+        : '-';
+
+      return `
+        <tr>
+          <td>
+            ${powerStatusBadge(d.online)}
+            <div class="text-muted" style="font-size:11px;margin-top:3px;">${formatTimeAgo(d.last_seen)}</div>
+          </td>
+          <td>
+            <div style="font-weight:500;color:var(--text-main);">${esc(d.operator_name)}</div>
+            <div class="text-muted" style="font-size:12px;">${esc(d.department)} &bull; ${esc(d.location)}</div>
+          </td>
+          <td>
+            ${deviceTypeBadge(d.device_type)}
+            <div style="font-size:12px;margin-top:3px;">${vendorModel}</div>
+          </td>
+          <td>
+            <div class="mono">${esc(d.mac_address)}</div>
+            <div class="mono text-muted" style="font-size:11.5px;">IP: ${esc(d.static_ip)}</div>
+          </td>
+          <td>${uplink}<div class="text-muted mono" style="font-size:11px;margin-top:2px;">Ping: ${latency}</div></td>
+          <td>${portsSummary}<div class="text-muted" style="font-size:11px;">${cpuTemp}</div></td>
+          <td>${openPorts}</td>
+          <td>${healthPercentBadge(h)}</td>
+          <td>
+            <div class="action-dropdown">
+              <button type="button" class="btn btn-outline-primary btn-sm" onclick="openActionMenu(event, '${esc(d.mac_address)}')">
+                Aksi &#9662;
+              </button>
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h3 class="page-title">Monitoring Switch Manage &amp; Router (MikroTik / Lainnya)</h3>
+        <p class="page-subtitle">Pemantauan agentless Switch Manage &amp; Router (UP/DOWN, Ping, Port Manajemen 8291/22/80/443, Uplink &amp; Kesehatan)</p>
+      </div>
+      <div class="header-actions">
+        <button class="btn btn-light" onclick="state.defaultRegisterType='switch_manage'; navigate('register')">
+          <i data-feather="plus"></i> Tambah Switch Manage
+        </button>
+        <button class="btn btn-primary" onclick="state.defaultRegisterType='router'; navigate('register')">
+          <i data-feather="plus"></i> Tambah Router
+        </button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-body">
+        ${
+          list.length
+            ? `<div class="table-responsive">
+                 <table class="noble-table">
+                   <thead>
+                     <tr>
+                       <th>Status Device</th>
+                       <th>Nama Perangkat / Site</th>
+                       <th>Tipe &amp; Model</th>
+                       <th>MAC &amp; IP Static</th>
+                       <th>Uplink &amp; Ping</th>
+                       <th>Port / CPU &amp; Suhu</th>
+                       <th>Port Layanan</th>
+                       <th>Kesehatan</th>
+                       <th>Aksi</th>
+                     </tr>
+                   </thead>
+                   <tbody>${rows}</tbody>
+                 </table>
+               </div>`
+            : `<p class="text-muted" style="text-align:center;padding:28px 0;">
+                 Belum ada Switch Manage atau Router terdaftar. Klik tombol di kanan atas untuk mendaftarkan Switch Manage / Router MikroTik.
+               </p>`
+        }
+      </div>
+    </div>
+  `;
+}
+
+async function triggerProbe(mac) {
+  try {
+    showToast('Menjalankan Probe (Ping & Port Check)...', 'info');
+    await fetchJSON(`/api/devices/${encodeURIComponent(mac)}/probe`, { method: 'POST' });
+    showToast('Cek kesehatan (Probe) berhasil diperbarui!', 'success');
+    await refreshAll(true, true);
+  } catch (err) {
+    showToast(`Probe gagal: ${err.message}`, 'error');
+  }
 }
 
 // -------------------- View: Device Detail --------------------
@@ -833,18 +1149,23 @@ async function renderDeviceDetail(root) {
       </div>
       <div class="header-actions">
         <button class="btn btn-light" onclick="openEditModal('${esc(d.mac_address)}')">
-          <i data-feather="edit-2"></i> Edit Operator / IP
-        </button>
-        <button class="btn btn-outline-primary" onclick="triggerSimulate('${esc(d.mac_address)}')">
-          <i data-feather="zap"></i> Simulasi Diagnostik
+          <i data-feather="edit-2"></i> Edit Data / IP
         </button>
         ${
-          isAdmin()
-            ? `<button class="btn btn-danger-outline" onclick="deleteDevice('${esc(d.mac_address)}')">
-                 <i data-feather="trash-2"></i> Hapus
+          isNetworkInfraType(d.device_type)
+            ? `<button class="btn btn-primary" onclick="triggerProbe('${esc(d.mac_address)}')">
+                 <i data-feather="radio"></i> Cek Kesehatan (Probe)
                </button>`
-            : ''
+            : `<button class="btn btn-outline-primary" onclick="triggerSimulate('${esc(d.mac_address)}')">
+                 <i data-feather="zap"></i> Simulasi Diagnostik
+               </button>`
         }
+        <button class="btn btn-light" onclick="openLogModal('${esc(d.mac_address)}')">
+          <i data-feather="terminal"></i> Log &amp; Ping
+        </button>
+        <button class="btn btn-danger-outline" onclick="forgetDevice('${esc(d.mac_address)}', '${esc(d.operator_name)}')">
+          <i data-feather="x-circle"></i> Forget
+        </button>
       </div>
     </div>
 
@@ -878,7 +1199,7 @@ async function renderDeviceDetail(root) {
             </div>
             <div class="spec-list">
               <div class="spec-row"><span class="spec-key">Blok Jaringan / Subnet</span><span class="spec-val mono">${esc(d.network_block)} ${d.in_allowed_subnet ? '<span class="badge badge-high">Valid</span>' : '<span class="badge badge-emergency">Di Luar Blok</span>'}</span></div>
-              <div class="spec-row"><span class="spec-key">Tipe Perangkat</span><span class="spec-val">${d.device_type === 'laptop' ? 'Laptop / Notebook' : 'PC Desktop'}</span></div>
+              <div class="spec-row"><span class="spec-key">Tipe Perangkat</span><span class="spec-val">${deviceTypeBadge(d.device_type)}</span></div>
               <div class="spec-row"><span class="spec-key">Sistem Operasi</span><span class="spec-val">${esc(t ? `${t.specs.os_name} ${t.specs.os_version}` : '-')}</span></div>
               <div class="spec-row"><span class="spec-key">Uptime</span><span class="spec-val">${t ? formatUptime(t.specs.uptime_secs) : '-'}</span></div>
             </div>
@@ -897,7 +1218,7 @@ async function renderDeviceDetail(root) {
       </div>
     </div>
 
-    ${t ? renderHardwareDiagnosticsGrid(t, d.device_type) : ''}
+    ${t ? (t.infra_diag ? renderInfraDiagnosticsCard(t, d.device_type) : renderHardwareDiagnosticsGrid(t, d.device_type)) : ''}
 
     <!-- History Chart -->
     <div class="card">
@@ -1301,33 +1622,101 @@ function renderHardwareDiagnosticsGrid(t, deviceType) {
   `;
 }
 
+function renderInfraDiagnosticsCard(t, deviceType) {
+  const inf = t.infra_diag;
+  const titleMap = {
+    access_point: 'Diagnostik Access Point (UniFi / Wireless AP)',
+    switch_manage: 'Diagnostik Switch Manage',
+    router: 'Diagnostik Router (MikroTik / Core Router)',
+  };
+  const portsHtml =
+    inf.open_ports && inf.open_ports.length
+      ? inf.open_ports
+          .map((p) => {
+            const label =
+              p === 8291
+                ? '8291 (WinBox)'
+                : p === 22
+                ? '22 (SSH)'
+                : p === 443
+                ? '443 (HTTPS)'
+                : p === 80
+                ? '80 (HTTP)'
+                : p === 8443
+                ? '8443 (UniFi)'
+                : String(p);
+            return `<span class="badge badge-primary mono" style="margin:2px;">${label}</span>`;
+          })
+          .join(' ')
+      : '<span class="text-muted">Tidak ada port manajemen terbuka</span>';
+
+  return `
+    <div class="card">
+      <div class="card-body">
+        <div class="card-header-flex">
+          <span class="card-title"><i data-feather="${deviceType === 'access_point' ? 'wifi' : 'server'}"></i> ${titleMap[deviceType] || 'Diagnostik Perangkat Jaringan'}</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <span class="badge ${inf.reachable ? 'badge-high' : 'badge-emergency'}">${inf.reachable ? 'Reachable (UP)' : 'Unreachable (DOWN)'}</span>
+            <span class="badge ${inf.uplink_speed_mbps >= 1000 ? 'badge-high' : 'badge-medium'}">${esc(inf.uplink_label)}</span>
+          </div>
+        </div>
+
+        <div class="grid-2" style="margin-bottom:0;">
+          <div class="spec-list">
+            <div class="spec-row"><span class="spec-key">Vendor &amp; Model</span><span class="spec-val"><strong>${esc(inf.vendor)} ${esc(inf.model)}</strong></span></div>
+            <div class="spec-row"><span class="spec-key">Firmware / OS</span><span class="spec-val mono">${esc(inf.firmware_version)}</span></div>
+            <div class="spec-row"><span class="spec-key">ICMP Ping Latency</span><span class="spec-val mono"><strong>${inf.ping_latency_ms != null ? `${inf.ping_latency_ms.toFixed(1)} ms` : 'Timeout'}</strong></span></div>
+            <div class="spec-row"><span class="spec-key">Uplink Speed</span><span class="spec-val"><strong>${esc(inf.uplink_label)}</strong></span></div>
+            <div class="spec-row"><span class="spec-key">Port Layanan Terdeteksi</span><span class="spec-val">${portsHtml}</span></div>
+          </div>
+          <div class="spec-list">
+            <div class="spec-row"><span class="spec-key">CPU / Memory Usage</span><span class="spec-val">${inf.cpu_usage_pct.toFixed(1)}% &bull; ${inf.memory_usage_pct.toFixed(1)}%</span></div>
+            <div class="spec-row"><span class="spec-key">Suhu Board / Voltase</span><span class="spec-val">${inf.board_temp_c.toFixed(1)}°C &bull; ${inf.voltage_v.toFixed(1)} V</span></div>
+            ${
+              deviceType === 'access_point'
+                ? `<div class="spec-row"><span class="spec-key">Client WiFi Aktif / PoE</span><span class="spec-val"><strong>${inf.active_clients} client</strong> &bull; ${inf.poe_watts > 0 ? `${inf.poe_watts.toFixed(1)} W PoE` : 'DC'}</span></div>
+                   <div class="spec-row"><span class="spec-key">Channel WiFi</span><span class="spec-val mono">${esc(inf.wifi_channel || '-')}</span></div>`
+                : `<div class="spec-row"><span class="spec-key">${deviceType === 'switch_manage' ? 'Port Aktif / Total Port' : 'Active Leases / Sessions'}</span><span class="spec-val"><strong>${deviceType === 'switch_manage' ? `${inf.active_clients} / ${inf.total_ports} Port` : `${inf.active_clients} aktif`}</strong></span></div>`
+            }
+            <div class="spec-row"><span class="spec-key">Analisis Probe</span><span class="spec-val">${esc(inf.detail)}</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 // -------------------- View: Register Device --------------------
 function renderRegister(root) {
-  const defaultCidr = state.networks[0]?.cidr || '192.168.10.0/24';
+  const defaultCidr = state.networks[0]?.cidr || '10.10.10.0/24';
+  const defType = state.defaultRegisterType || 'pc';
   root.innerHTML = `
     <div class="page-header">
       <div>
-        <h3 class="page-title">Registrasi Awal Perangkat PC / Laptop</h3>
-        <p class="page-subtitle">Daftarkan nama operator/pemakai, MAC Address permanen, dan Static IP LAN (MikroTik)</p>
+        <h3 class="page-title">Registrasi Perangkat (PC, Laptop, Access Point, Switch &amp; Router)</h3>
+        <p class="page-subtitle">Satu formulir terpadu untuk mendaftarkan komputer, laptop, Access Point (UniFi/lainnya), Switch Manage, dan Router (MikroTik/lainnya)</p>
       </div>
     </div>
 
     <div class="grid-12">
       <div class="card col-7">
         <div class="card-body">
-          <div class="card-title" style="margin-bottom:16px;"><i data-feather="user-plus"></i> Formulir Pendaftaran Perangkat</div>
+          <div class="card-title" style="margin-bottom:16px;"><i data-feather="plus-circle"></i> Formulir Pendaftaran Perangkat</div>
           <form onsubmit="submitRegisterDevice(event)">
             <div class="form-grid-2">
               <div class="form-group">
-                <label>Nama Operator / Human Pemakai *</label>
-                <input type="text" id="regOperator" class="form-control" placeholder="Contoh: Dr. Ahmad Fauzi" required />
-              </div>
-              <div class="form-group">
                 <label>Tipe Perangkat *</label>
                 <select id="regType" class="form-control">
-                  <option value="pc">PC Desktop</option>
-                  <option value="laptop">Laptop / Notebook</option>
+                  <option value="pc" ${defType === 'pc' ? 'selected' : ''}>Komputer (PC Desktop)</option>
+                  <option value="laptop" ${defType === 'laptop' ? 'selected' : ''}>Laptop / Notebook</option>
+                  <option value="access_point" ${defType === 'access_point' ? 'selected' : ''}>Access Point (UniFi / TP-Link / Ruijie / lainnya)</option>
+                  <option value="switch_manage" ${defType === 'switch_manage' ? 'selected' : ''}>Switch Manage (MikroTik / Cisco / TP-Link / lainnya)</option>
+                  <option value="router" ${defType === 'router' ? 'selected' : ''}>Router (MikroTik / Cisco / lainnya)</option>
                 </select>
+              </div>
+              <div class="form-group">
+                <label>Nama Operator / Nama Perangkat *</label>
+                <input type="text" id="regOperator" class="form-control" placeholder="Contoh: Dr. Ahmad / AP-UniFi-Lt2 / Router-Core-FT" required />
               </div>
             </div>
 
@@ -1702,8 +2091,16 @@ async function submitRegisterDevice(e) {
       body: JSON.stringify(payload),
     });
     showToast(`Perangkat ${dev.mac_address} berhasil didaftarkan!`, 'success');
-    await refreshAll(true);
-    navigate('detail', dev.mac_address);
+    if (isNetworkInfraType(dev.device_type)) {
+      try {
+        await fetchJSON(`/api/devices/${encodeURIComponent(dev.mac_address)}/probe`, { method: 'POST' });
+      } catch (_) {}
+    }
+    state.defaultRegisterType = 'pc';
+    await refreshAll(true, true);
+    if (dev.device_type === 'access_point') navigate('access_points');
+    else if (dev.device_type === 'switch_manage' || dev.device_type === 'router') navigate('network_devices');
+    else navigate('detail', dev.mac_address);
   } catch (err) {
     showToast(err.message, 'error');
   }

@@ -2,7 +2,7 @@ use crate::db::Database;
 use chrono::{Duration, Utc};
 use diagnode_shared::{
     BatteryDiag, CpuDiag, CpuSpec, CreateNetworkConfigRequest, CreateSiteGroupRequest, DeviceType,
-    GpuDiag, GpuSpec, HardwareSpecs, MemoryDiag, MemorySpec, MoboDiag, MotherboardSpec,
+    GpuDiag, GpuSpec, HardwareSpecs, InfraDiag, MemoryDiag, MemorySpec, MoboDiag, MotherboardSpec,
     NetworkDiag, PartitionDiag, PowerDiag, RamModule, RegisterDeviceRequest, StorageDiag,
     StorageSpec, TelemetryPayload,
 };
@@ -180,11 +180,248 @@ pub fn build_simulated_telemetry(
     subnet: &str,
     device_type: &DeviceType,
 ) -> TelemetryPayload {
-    let profile = match device_type {
-        DeviceType::Laptop => "high_laptop",
-        DeviceType::Pc => "high_pc",
+    match device_type {
+        DeviceType::AccessPoint | DeviceType::SwitchManage | DeviceType::Router => {
+            let ports = match device_type {
+                DeviceType::Router => vec![22, 80, 8291],
+                DeviceType::SwitchManage => vec![22, 80, 443],
+                _ => vec![22, 80, 443],
+            };
+            build_infra_telemetry(mac, ip, subnet, device_type, "", "", true, Some(2.4), ports)
+        }
+        DeviceType::Laptop => build_profile_payload(mac, ip, subnet, "high_laptop", Utc::now(), 0.0),
+        DeviceType::Pc => build_profile_payload(mac, ip, subnet, "high_pc", Utc::now(), 0.0),
+    }
+}
+
+pub fn build_infra_telemetry(
+    mac: &str,
+    ip: &str,
+    subnet: &str,
+    device_type: &DeviceType,
+    operator_name: &str,
+    notes: &str,
+    reachable: bool,
+    latency_ms: Option<f32>,
+    open_ports: Vec<u16>,
+) -> TelemetryPayload {
+    let ts = Utc::now();
+    let lower_notes = format!("{} {}", operator_name, notes).to_lowercase();
+    let has_winbox = open_ports.contains(&8291);
+
+    let (vendor, model, firmware, uplink_mbps, total_ports, active_clients, poe_w, wifi_ch, base_temp) =
+        match device_type {
+            DeviceType::AccessPoint => {
+                if lower_notes.contains("tp-link") || lower_notes.contains("omada") || lower_notes.contains("eap") {
+                    ("TP-Link Omada", "EAP650 AX3000", "v1.0.12", 1000u64, 0u32, 18u32, 9.4f32, "Ch 44 (5 GHz) / Ch 1 (2.4 GHz)", 49.0f32)
+                } else if lower_notes.contains("ruijie") || lower_notes.contains("reyee") {
+                    ("Ruijie Reyee", "RG-RAP2260(G)", "ReyeeOS 1.242", 1000, 0, 22, 10.2, "Ch 36 (5 GHz) / Ch 6 (2.4 GHz)", 48.0)
+                } else {
+                    ("Ubiquiti UniFi", "UniFi U6-Pro", "6.6.77.15402", 1000, 0, 26, 8.8, "Ch 36 (5 GHz) / Ch 11 (2.4 GHz)", 46.0)
+                }
+            }
+            DeviceType::SwitchManage => {
+                if lower_notes.contains("cisco") {
+                    ("Cisco", "Catalyst 2960-X 24G", "IOS 15.2(7)E", 1000, 24, 19, 42.0, "", 44.0)
+                } else if lower_notes.contains("tp-link") {
+                    ("TP-Link JetStream", "TL-SG3428MP", "3.0.5", 1000, 28, 20, 68.5, "", 45.0)
+                } else {
+                    ("MikroTik", "CRS326-24G-2S+RM", "RouterOS 7.16.1", 1000, 26, 21, 0.0, "", 42.0)
+                }
+            }
+            DeviceType::Router => {
+                if lower_notes.contains("cisco") {
+                    ("Cisco", "ISR 4331", "IOS-XE 17.6", 1000, 4, 120, 0.0, "", 45.0)
+                } else {
+                    ("MikroTik", "RB5009UG+S+IN", "RouterOS 7.16.2", 2500, 8, 145, 0.0, "", 44.0)
+                }
+            }
+            _ => ("Generic", "Network Device", "-", 1000, 0, 0, 0.0, "", 45.0),
+        };
+
+    let lat = latency_ms.unwrap_or(if reachable { 2.0 } else { 999.0 });
+    let net_score: u8 = if !reachable {
+        15
+    } else if lat > 150.0 {
+        52
+    } else if lat > 50.0 {
+        76
+    } else {
+        95
     };
-    build_profile_payload(mac, ip, subnet, profile, Utc::now(), 0.0)
+
+    let board_temp = if reachable { base_temp } else { 0.0 };
+    let cpu_pct = if reachable { 18.0 } else { 0.0 };
+    let mem_pct = if reachable { 34.0 } else { 0.0 };
+    let voltage = if reachable { 24.1 } else { 0.0 };
+
+    let uplink_label = if uplink_mbps >= 2500 {
+        "2.5 Gbps (Multi-Gigabit)".to_string()
+    } else if uplink_mbps >= 1000 {
+        "1 Gbps (Gigabit)".to_string()
+    } else {
+        format!("{uplink_mbps} Mbps")
+    };
+
+    let ports_txt = if open_ports.is_empty() {
+        "tidak ada port manajemen terbuka".to_string()
+    } else {
+        open_ports.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+    };
+
+    let detail = if reachable {
+        format!(
+            "Probe Agentless OK: {} {} merespons ping {:.1} ms (port aktif: {}{}). Uplink {}.",
+            vendor,
+            model,
+            lat,
+            ports_txt,
+            if has_winbox { " — MikroTik WinBox terdeteksi" } else { "" },
+            uplink_label
+        )
+    } else {
+        format!(
+            "PERINGATAN: {} {} pada IP {} tidak merespons ICMP Ping (DOWN / Unreachable).",
+            vendor, model, ip
+        )
+    };
+
+    let conn_type = if matches!(device_type, DeviceType::AccessPoint) {
+        "LAN".to_string()
+    } else {
+        "LAN".to_string()
+    };
+
+    TelemetryPayload {
+        mac_address: mac.to_string(),
+        reported_ip: ip.to_string(),
+        subnet_cidr: subnet.to_string(),
+        timestamp: ts,
+        specs: HardwareSpecs {
+            hostname: if operator_name.trim().is_empty() {
+                format!("{}-{}", device_type.as_str().to_uppercase(), ip.replace('.', "-"))
+            } else {
+                operator_name.trim().to_string()
+            },
+            os_name: vendor.to_string(),
+            os_version: firmware.to_string(),
+            uptime_secs: if reachable { 259_200 } else { 0 },
+            cpu: CpuSpec {
+                model: format!("{vendor} {model} Embedded SoC"),
+                vendor: vendor.to_string(),
+                cores: 4,
+                threads: 4,
+                base_clock_mhz: 1200,
+                max_clock_mhz: 1400,
+                architecture: "ARM64 / Embedded".to_string(),
+            },
+            memory: MemorySpec {
+                total_gb: 1.0,
+                memory_type: "Embedded RAM".to_string(),
+                speed_mhz: 0,
+                slots_used: 1,
+                slots_total: 1,
+                modules: vec![],
+            },
+            gpus: vec![],
+            motherboard: MotherboardSpec {
+                manufacturer: vendor.to_string(),
+                model: model.to_string(),
+                serial_number: mac.replace(':', ""),
+                bios_version: firmware.to_string(),
+                bios_date: "-".to_string(),
+            },
+            storages: vec![],
+        },
+        cpu_diag: CpuDiag {
+            temperature_c: board_temp,
+            usage_percent: cpu_pct,
+            clock_mhz: 1200,
+            status: if reachable { "Normal".to_string() } else { "DOWN / Unreachable".to_string() },
+            health_score: net_score,
+        },
+        gpu_diags: vec![],
+        power_diag: PowerDiag {
+            psu_status: if reachable { "Normal".to_string() } else { "Offline".to_string() },
+            voltage_12v: if reachable { 12.02 } else { 0.0 },
+            voltage_5v: if reachable { 5.01 } else { 0.0 },
+            voltage_3v3: if reachable { 3.31 } else { 0.0 },
+            vcore_v: 1.10,
+            ac_online: reachable,
+            voltage_fluctuation_pct: if reachable { 0.8 } else { 0.0 },
+            detail: if reachable {
+                if poe_w > 0.0 {
+                    format!("Daya PoE aktif ({poe_w:.1} W) & voltase {voltage:.1}V stabil.")
+                } else {
+                    format!("Adaptor/PSU stabil ({voltage:.1}V).")
+                }
+            } else {
+                "Perangkat tidak merespons (cek daya/PoE/kabel LAN).".to_string()
+            },
+            health_score: net_score,
+        },
+        storage_diags: vec![],
+        active_partitions: vec![],
+        battery_diag: None,
+        memory_diag: MemoryDiag {
+            usage_percent: mem_pct,
+            used_gb: 0.34,
+            available_gb: 0.66,
+            memtest_status: if reachable { "Pass".to_string() } else { "Fail".to_string() },
+            memtest_errors: 0,
+            memtest_bandwidth_mbps: 0.0,
+            memtest_detail: if reachable { "Memori perangkat jaringan stabil.".to_string() } else { "Tidak dapat dijangkau.".to_string() },
+            health_score: net_score,
+        },
+        mobo_diag: MoboDiag {
+            chipset_temp_c: board_temp,
+            fan_rpm: 0,
+            pnp_error_count: 0,
+            bios_status: firmware.to_string(),
+            auto_check_status: if reachable { "Normal".to_string() } else { "Critical".to_string() },
+            detail: detail.clone(),
+            health_score: net_score,
+        },
+        network_diag: Some(NetworkDiag {
+            connection_type: conn_type,
+            adapter_name: format!("{vendor} {model} Uplink"),
+            interface_alias: "Uplink / Eth0".to_string(),
+            driver_version: firmware.to_string(),
+            driver_provider: vendor.to_string(),
+            link_speed_mbps: uplink_mbps,
+            speed_label: uplink_label.clone(),
+            is_gigabit_link: uplink_mbps >= 1000,
+            driver_supports_gigabit: uplink_mbps >= 1000,
+            wifi_standard: if matches!(device_type, DeviceType::AccessPoint) {
+                "WiFi 6 (802.11ax)".to_string()
+            } else {
+                String::new()
+            },
+            wifi_ssid: String::new(),
+            wifi_band: wifi_ch.to_string(),
+            wifi_signal_pct: if reachable { 95 } else { 0 },
+            detail: detail.clone(),
+        }),
+        infra_diag: Some(InfraDiag {
+            vendor: vendor.to_string(),
+            model: model.to_string(),
+            firmware_version: firmware.to_string(),
+            ping_latency_ms: if reachable { Some(lat) } else { None },
+            reachable,
+            open_ports,
+            uplink_speed_mbps: uplink_mbps,
+            uplink_label,
+            active_clients,
+            total_ports,
+            poe_watts: poe_w,
+            wifi_channel: wifi_ch.to_string(),
+            board_temp_c: board_temp,
+            cpu_usage_pct: cpu_pct,
+            memory_usage_pct: mem_pct,
+            voltage_v: voltage,
+            detail,
+        }),
+    }
 }
 
 fn build_profile_payload(
@@ -401,6 +638,7 @@ fn build_profile_payload(
                 wifi_signal_pct: 92,
                 detail: "Driver mendukung WiFi 6E (802.11ax) 160MHz, link aktif 1201 Mbps (sinyal 92%).".to_string(),
             }),
+            infra_diag: None,
         },
         "medium_pc" => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -630,6 +868,7 @@ fn build_profile_payload(
                 wifi_signal_pct: 0,
                 detail: "PERHATIAN: Driver & NIC mendukung Gigabit (1 Gbps), tetapi link aktif hanya 100 Mbps. Cek kabel LAN (Cat5e/Cat6) atau port switch.".to_string(),
             }),
+            infra_diag: None,
         },
         "medium_laptop" => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -810,6 +1049,7 @@ fn build_profile_payload(
                 wifi_signal_pct: 74,
                 detail: "Terhubung via WiFi 5 (802.11ac) 5 GHz pada kecepatan 433 Mbps (sinyal 74%).".to_string(),
             }),
+            infra_diag: None,
         },
         "low_pc" => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -1024,6 +1264,7 @@ fn build_profile_payload(
                 wifi_signal_pct: 0,
                 detail: "Koneksi LAN optimal 1 Gbps (Gigabit) — driver & hardware Gigabit aktif penuh.".to_string(),
             }),
+            infra_diag: None,
         },
         "emergency_pc" => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -1206,6 +1447,7 @@ fn build_profile_payload(
                 wifi_signal_pct: 0,
                 detail: "NIC/Driver hanya mendukung Fast Ethernet 100 Mbps (belum mendukung Gigabit 1 Gbps).".to_string(),
             }),
+            infra_diag: None,
         },
         _ => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -1489,6 +1731,7 @@ fn build_profile_payload(
                 wifi_signal_pct: 0,
                 detail: "Koneksi LAN optimal 1 Gbps (Gigabit) — driver Intel I225-V mendukung hingga 2.5 Gbps.".to_string(),
             }),
+            infra_diag: None,
         },
     }
 }
