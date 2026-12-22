@@ -4,10 +4,10 @@ use argon2::{
 };
 use chrono::{DateTime, Duration, Utc};
 use diagnode_shared::{
-    evaluate_overall_health, ip_in_cidr, normalize_mac, AdoptDeviceRequest,
+    evaluate_overall_health, ip_in_cidr, normalize_mac, AdoptDeviceRequest, BulkAdoptRequest,
     CreateNetworkConfigRequest, CreateSiteGroupRequest, CreateUserRequest, DashboardStats,
-    DeviceLogEntry, DeviceRecord, DeviceType, HealthCategory, LoginResponse, NetworkConfig,
-    OverallHealthSummary, RegisterDeviceRequest, SiteGroup, TelemetryHistoryPoint,
+    DeviceLogEntry, DeviceRecord, DeviceType, GlobalLogEntry, HealthCategory, LoginResponse,
+    NetworkConfig, OverallHealthSummary, RegisterDeviceRequest, SiteGroup, TelemetryHistoryPoint,
     TelemetryPayload, UpdateDeviceRequest, UpdateUserRequest, UserInfo, UserRole,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -133,6 +133,10 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE devices ADD COLUMN down_mute_note TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN device_model TEXT NOT NULL DEFAULT ''",
             [],
         );
 
@@ -272,8 +276,8 @@ impl Database {
         conn.execute(
             "INSERT INTO devices (
                 id, mac_address, static_ip, operator_name, department, location,
-                device_type, network_block, notes, probe_mode, snmp_community, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                device_type, network_block, notes, probe_mode, snmp_community, device_model, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 id,
                 mac,
@@ -286,6 +290,7 @@ impl Database {
                 req.notes.trim(),
                 probe_mode,
                 snmp_comm,
+                req.device_model.trim(),
                 now.to_rfc3339()
             ],
         )
@@ -355,6 +360,11 @@ impl Database {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&existing.snmp_community);
+        let device_model = req
+            .device_model
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(&existing.device_model);
 
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -367,8 +377,9 @@ impl Database {
                 network_block = ?6,
                 notes = ?7,
                 probe_mode = ?8,
-                snmp_community = ?9
-             WHERE mac_address = ?10",
+                snmp_community = ?9,
+                device_model = ?10
+             WHERE mac_address = ?11",
             params![
                 static_ip,
                 operator_name,
@@ -379,6 +390,7 @@ impl Database {
                 notes,
                 probe_mode,
                 snmp_community,
+                device_model,
                 mac
             ],
         )
@@ -519,6 +531,7 @@ impl Database {
 
         // Auto-discover agent devices that are not yet registered -> insert as Pending Adopt (adopted = 0)
         let existing = self.get_device_by_mac(&mac).map_err(|e| e.to_string())?;
+        let was_online = existing.as_ref().map(|d| d.online);
         if existing.is_none() {
             let id = Uuid::new_v4().to_string();
             let now = Utc::now();
@@ -622,67 +635,107 @@ impl Database {
 
         drop(conn);
 
-        // Record structured Agent hardware & software diagnostic activity logs
-        let level = if health.score < 30 {
+        // Log explicit UP <-> DOWN state transitions with exact live timestamp
+        if let Some(prev_up) = was_online {
+            if prev_up && !is_up_now {
+                let _ = self.append_device_log(
+                    &mac,
+                    "ERROR",
+                    "TRANSITION",
+                    &format!(
+                        "PUTUS (DOWN) pada IP {} — perangkat tidak merespons Ping/SNMP.",
+                        payload.reported_ip
+                    ),
+                );
+            } else if !prev_up && is_up_now {
+                let _ = self.append_device_log(
+                    &mac,
+                    "INFO",
+                    "TRANSITION",
+                    &format!(
+                        "KEMBALI UP pada IP {} — koneksi pulih & merespons normal.",
+                        payload.reported_ip
+                    ),
+                );
+            }
+        }
+
+        // Record structured Agent / Infra diagnostic activity logs
+        let level = if !is_up_now || health.score < 30 {
             "ERROR"
         } else if health.score < 80 {
             "WARN"
         } else {
             "INFO"
         };
-        let _ = self.append_device_log(
-            &mac,
-            level,
-            "AGENT",
-            &format!(
-                "Heartbeat diterima dari IP {} — Skor Kesehatan {}% ({})",
-                payload.reported_ip, health.score, health.label
-            ),
-        );
-        let _ = self.append_device_log(
-            &mac,
-            if payload.cpu_diag.temperature_c >= 80.0 || payload.power_diag.health_score < 60 {
-                "WARN"
-            } else {
-                "INFO"
-            },
-            "HARDWARE",
-            &format!(
-                "Cek Hardware: CPU {:.1}°C ({:.0}%), RAM {:.0}% (MemTest: {}, {} err), PSU {} (12V={:.2}V), Storage {} disk / {} partisi, Mobo {} ({} PnP err)",
-                payload.cpu_diag.temperature_c,
-                payload.cpu_diag.usage_percent,
-                payload.memory_diag.usage_percent,
-                payload.memory_diag.memtest_status,
-                payload.memory_diag.memtest_errors,
-                payload.power_diag.psu_status,
-                payload.power_diag.voltage_12v,
-                payload.storage_diags.len(),
-                payload.active_partitions.len(),
-                payload.mobo_diag.auto_check_status,
-                payload.mobo_diag.pnp_error_count
-            ),
-        );
-        let net_msg = if let Some(n) = &payload.network_diag {
-            format!(
-                "Cek Software & Jaringan: OS {} {} (Uptime {} mnt), {} {} ({}), Driver {}",
-                payload.specs.os_name,
-                payload.specs.os_version,
-                payload.specs.uptime_secs / 60,
-                n.connection_type,
-                n.speed_label,
-                if n.connection_type == "WiFi" { &n.wifi_standard } else { &n.adapter_name },
-                n.driver_version
-            )
+        if let Some(inf) = &payload.infra_diag {
+            let _ = self.append_device_log(
+                &mac,
+                level,
+                "PING",
+                &format!(
+                    "{} ({} {}) — {}",
+                    if inf.reachable { "UP" } else { "DOWN" },
+                    inf.vendor,
+                    inf.model,
+                    inf.detail
+                ),
+            );
         } else {
-            format!(
-                "Cek Software: OS {} {} (Uptime {} mnt), Hostname {}",
-                payload.specs.os_name,
-                payload.specs.os_version,
-                payload.specs.uptime_secs / 60,
-                payload.specs.hostname
-            )
-        };
-        let _ = self.append_device_log(&mac, "INFO", "SOFTWARE", &net_msg);
+            let _ = self.append_device_log(
+                &mac,
+                level,
+                if health.score < 50 { "HEALTH" } else { "AGENT" },
+                &format!(
+                    "Heartbeat diterima dari IP {} — Skor Kesehatan {}% ({})",
+                    payload.reported_ip, health.score, health.label
+                ),
+            );
+            let _ = self.append_device_log(
+                &mac,
+                if payload.cpu_diag.temperature_c >= 80.0 || payload.power_diag.health_score < 60 {
+                    "WARN"
+                } else {
+                    "INFO"
+                },
+                "HARDWARE",
+                &format!(
+                    "Cek Hardware: CPU {:.1}°C ({:.0}%), RAM {:.0}% (MemTest: {}, {} err), PSU {} (12V={:.2}V), Storage {} disk / {} partisi, Mobo {} ({} PnP err)",
+                    payload.cpu_diag.temperature_c,
+                    payload.cpu_diag.usage_percent,
+                    payload.memory_diag.usage_percent,
+                    payload.memory_diag.memtest_status,
+                    payload.memory_diag.memtest_errors,
+                    payload.power_diag.psu_status,
+                    payload.power_diag.voltage_12v,
+                    payload.storage_diags.len(),
+                    payload.active_partitions.len(),
+                    payload.mobo_diag.auto_check_status,
+                    payload.mobo_diag.pnp_error_count
+                ),
+            );
+            let net_msg = if let Some(n) = &payload.network_diag {
+                format!(
+                    "Cek Software & Jaringan: OS {} {} (Uptime {} mnt), {} {} ({}), Driver {}",
+                    payload.specs.os_name,
+                    payload.specs.os_version,
+                    payload.specs.uptime_secs / 60,
+                    n.connection_type,
+                    n.speed_label,
+                    if n.connection_type == "WiFi" { &n.wifi_standard } else { &n.adapter_name },
+                    n.driver_version
+                )
+            } else {
+                format!(
+                    "Cek Software: OS {} {} (Uptime {} mnt), Hostname {}",
+                    payload.specs.os_name,
+                    payload.specs.os_version,
+                    payload.specs.uptime_secs / 60,
+                    payload.specs.hostname
+                )
+            };
+            let _ = self.append_device_log(&mac, "INFO", "SOFTWARE", &net_msg);
+        }
 
         let updated = self
             .get_device_by_mac(&mac)
@@ -747,6 +800,118 @@ impl Database {
         rows.collect()
     }
 
+    pub fn list_global_logs(&self, limit: usize) -> rusqlite::Result<Vec<GlobalLogEntry>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT l.id, l.device_mac, d.operator_name, COALESCE(d.last_reported_ip, d.static_ip),
+                    d.device_type, d.department, l.timestamp, l.level, l.category, l.message
+             FROM device_logs l
+             JOIN devices d ON d.mac_address = l.device_mac
+             ORDER BY l.id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |row| {
+            let ts_str: String = row.get(6)?;
+            let timestamp = DateTime::parse_from_rfc3339(&ts_str)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let dtype_str: String = row.get(4)?;
+            Ok(GlobalLogEntry {
+                id: row.get(0)?,
+                device_mac: row.get(1)?,
+                device_name: row.get(2)?,
+                device_ip: row.get(3)?,
+                device_type: DeviceType::from_str_lossy(&dtype_str),
+                department: row.get(5)?,
+                timestamp,
+                level: row.get(7)?,
+                category: row.get(8)?,
+                message: row.get(9)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn bulk_adopt_devices(&self, req: &BulkAdoptRequest) -> Result<Vec<DeviceRecord>, String> {
+        if req.department.trim().is_empty() {
+            return Err("Site / Group wajib dipilih untuk Adopt Massal.".to_string());
+        }
+        if req.items.is_empty() {
+            return Err("Pilih minimal 1 perangkat untuk di-Adopt.".to_string());
+        }
+        let probe_mode = if req.probe_mode.trim().is_empty() {
+            "ping"
+        } else {
+            req.probe_mode.trim()
+        };
+        let snmp_comm = if req.snmp_community.trim().is_empty() {
+            "public"
+        } else {
+            req.snmp_community.trim()
+        };
+
+        let mut results = Vec::new();
+        for item in &req.items {
+            let mac = normalize_mac(&item.mac_address);
+            if mac.len() != 17 {
+                continue;
+            }
+            let chosen_model = if !req.force_model.trim().is_empty() {
+                req.force_model.trim().to_string()
+            } else {
+                item.model.trim().to_string()
+            };
+            let loc = if !item.location.trim().is_empty() {
+                item.location.trim().to_string()
+            } else if !req.default_location.trim().is_empty() {
+                req.default_location.trim().to_string()
+            } else {
+                "-".to_string()
+            };
+            let name = if item.name.trim().is_empty() {
+                format!("{}-{}", req.device_type.as_str().to_uppercase(), item.ip)
+            } else {
+                item.name.trim().to_string()
+            };
+
+            if let Ok(Some(_)) = self.get_device_by_mac(&mac) {
+                let upd = UpdateDeviceRequest {
+                    static_ip: Some(item.ip.trim().to_string()),
+                    operator_name: Some(name),
+                    department: Some(req.department.trim().to_string()),
+                    location: Some(loc),
+                    device_type: Some(req.device_type.clone()),
+                    network_block: Some(req.network_block.trim().to_string()),
+                    notes: Some(chosen_model.clone()),
+                    probe_mode: Some(probe_mode.to_string()),
+                    snmp_community: Some(snmp_comm.to_string()),
+                    device_model: Some(chosen_model),
+                };
+                if let Ok(dev) = self.update_device(&mac, &upd) {
+                    results.push(dev);
+                }
+            } else {
+                let reg = RegisterDeviceRequest {
+                    mac_address: mac,
+                    static_ip: item.ip.trim().to_string(),
+                    operator_name: name,
+                    department: req.department.trim().to_string(),
+                    location: loc,
+                    device_type: req.device_type.clone(),
+                    network_block: req.network_block.trim().to_string(),
+                    notes: chosen_model.clone(),
+                    probe_mode: probe_mode.to_string(),
+                    snmp_community: snmp_comm.to_string(),
+                    device_model: chosen_model,
+                };
+                if let Ok(dev) = self.register_device(&reg) {
+                    results.push(dev);
+                }
+            }
+        }
+        Ok(results)
+    }
+
     pub fn get_device_by_mac(&self, mac_raw: &str) -> rusqlite::Result<Option<DeviceRecord>> {
         let mac = normalize_mac(mac_raw);
         let networks = self.list_networks()?;
@@ -754,7 +919,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, mac_address, static_ip, last_reported_ip, operator_name, department,
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
-                    latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note
+                    latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model
              FROM devices WHERE mac_address = ?1",
         )?;
         stmt.query_row(params![mac], |row| Self::map_device_row(row, &networks))
@@ -767,7 +932,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, mac_address, static_ip, last_reported_ip, operator_name, department,
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
-                    latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note
+                    latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model
              FROM devices ORDER BY adopted ASC, department ASC, operator_name ASC",
         )?;
         let rows = stmt.query_map([], |row| Self::map_device_row(row, &networks))?;
@@ -936,6 +1101,7 @@ impl Database {
         let probe_mode: String = row.get::<_, Option<String>>(15)?.unwrap_or_else(|| "ping".to_string());
         let snmp_community: String = row.get::<_, Option<String>>(16)?.unwrap_or_else(|| "public".to_string());
         let down_mute_note: String = row.get::<_, Option<String>>(17)?.unwrap_or_default();
+        let device_model: String = row.get::<_, Option<String>>(18)?.unwrap_or_default();
 
         let last_seen = last_seen_str.and_then(|s| {
             DateTime::parse_from_rfc3339(&s)
@@ -999,6 +1165,7 @@ impl Database {
             notes,
             probe_mode,
             snmp_community,
+            device_model,
             down_mute_note,
             adopted: adopted_i != 0,
             online,

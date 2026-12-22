@@ -78,9 +78,9 @@
             </a>
           </li>
           <li class="nav-item">
-            <a href="#" class="nav-link" data-view="alerts" onclick="navigate('alerts'); return false;">
-              <i class="link-icon" data-feather="alert-triangle"></i>
-              <span class="link-title">Darurat &amp; Peringatan</span>
+            <a href="#" class="nav-link" data-view="logs" onclick="navigate('logs'); return false;">
+              <i class="link-icon" data-feather="file-text"></i>
+              <span class="link-title">Log</span>
               <span class="badge badge-danger-soft ms-auto" id="sidebarAlertBadge">0</span>
             </a>
           </li>
@@ -150,7 +150,7 @@
           <button class="nav-icon-btn" onclick="refreshAll()" title="Refresh Data">
             <i data-feather="refresh-cw"></i>
           </button>
-          <button class="nav-icon-btn" onclick="navigate('alerts')" title="Perangkat Darurat">
+          <button class="nav-icon-btn" onclick="navigate('logs')" title="Log &amp; Peringatan">
             <i data-feather="bell"></i>
             <span class="bell-indicator hidden" id="bellDot"></span>
           </button>
@@ -241,6 +241,10 @@
               <label>SNMP Community</label>
               <input type="text" id="editSnmpComm" class="form-control mono" placeholder="public" />
             </div>
+          </div>
+          <div class="form-group">
+            <label>Model Perangkat (opsional — misal UAP-AC-Pro / LGS310MPC / RB5009)</label>
+            <input type="text" id="editDeviceModel" class="form-control" placeholder="Kosongkan untuk auto-detect" />
           </div>
           <div class="form-group">
             <label>Catatan</label>
@@ -372,24 +376,24 @@
     </div>
   </div>
 
-  <!-- Device Real-time Ping & Agent Activity Log Modal -->
+  <!-- Device Real-time Ping / SNMP Graph & Agent Activity Log Modal -->
   <div class="modal-backdrop hidden" id="logModal">
-    <div class="modal-card" style="max-width:780px;">
+    <div class="modal-card" style="max-width:880px;">
       <div class="modal-header">
         <div>
-          <h5 id="logModalTitle">Log Real-time Ping &amp; Aktivitas Agent</h5>
+          <h5 id="logModalTitle">Log Real-time Ping / SNMP &amp; Aktivitas</h5>
           <div class="text-muted mono" style="font-size:12px;" id="logModalSubtitle"></div>
         </div>
         <button class="icon-close" onclick="closeLogModal()"><i data-feather="x"></i></button>
       </div>
-      <div class="modal-body" style="max-height:75vh;overflow-y:auto;">
+      <div class="modal-body" style="max-height:78vh;overflow-y:auto;">
         <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
             <button class="btn btn-primary btn-sm" id="btnToggleAutoPing" onclick="toggleAutoPing()">
-              <i data-feather="activity"></i> Mulai Auto-Ping (3 dtk)
+              <i data-feather="activity"></i> Mulai Live Ping/SNMP (3 dtk)
             </button>
             <button class="btn btn-light btn-sm" onclick="runSinglePing()">
-              <i data-feather="radio"></i> Ping Sekali
+              <i data-feather="radio"></i> Cek Sekali
             </button>
             <button class="btn btn-light btn-sm" onclick="loadDeviceLogs()">
               <i data-feather="refresh-cw"></i> Refresh Log
@@ -398,22 +402,107 @@
           <div id="pingLiveStatus" class="mono" style="font-size:12px;"></div>
         </div>
 
+        <div class="grid-12" style="margin-bottom:14px;">
+          <div class="sub-card col-7" style="padding:12px;">
+            <div style="font-size:11.5px;font-weight:600;color:var(--text-muted);text-transform:uppercase;margin-bottom:4px;">
+              Grafik Latency Real-time (ms) — Live Ping / SNMP
+            </div>
+            <div id="livePingChart" style="min-height:175px;"></div>
+          </div>
+          <div class="sub-card col-5" style="padding:12px;">
+            <div style="font-size:11.5px;font-weight:600;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px;">
+              Timeline Putus (DOWN) &amp; Kembali UP (Jam Live)
+            </div>
+            <div id="outageTimeline" style="max-height:175px;overflow-y:auto;font-size:12px;"></div>
+          </div>
+        </div>
+
         <div style="margin-bottom:14px;">
           <div style="font-size:12px;font-weight:600;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px;">
-            Live Ping Console (ICMP Real-time)
+            Live Ping / SNMP Console (Detail Berjalan)
           </div>
-          <div class="code-block" id="pingConsole" style="min-height:95px;max-height:150px;overflow-y:auto;">Klik "Ping Sekali" atau "Mulai Auto-Ping" untuk memantau koneksi IP perangkat secara real-time...</div>
+          <div class="code-block" id="pingConsole" style="min-height:90px;max-height:140px;overflow-y:auto;">Klik "Cek Sekali" atau "Mulai Live Ping/SNMP" untuk memantau koneksi perangkat secara real-time...</div>
         </div>
 
         <div>
           <div style="font-size:12px;font-weight:600;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px;">
-            Log Aktivitas Agent (Cek Hardware, Software, Jaringan &amp; Ping)
+            Riwayat Log Perangkat (Transisi UP/DOWN, Ping/SNMP, Hardware &amp; Software)
           </div>
-          <div class="code-block" id="agentLogConsole" style="min-height:200px;max-height:290px;overflow-y:auto;">Memuat log aktivitas agent...</div>
+          <div class="code-block" id="agentLogConsole" style="min-height:160px;max-height:240px;overflow-y:auto;">Memuat log aktivitas...</div>
         </div>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-light" onclick="closeLogModal()">Tutup</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Scan Blok IP & Adopt Massal Modal (Access Point / Switch Manage / Router) -->
+  <div class="modal-backdrop hidden" id="scanModal">
+    <div class="modal-card" style="max-width:960px;">
+      <div class="modal-header">
+        <div>
+          <h5 id="scanModalTitle">Scan Blok IP &amp; Adopt Massal</h5>
+          <div class="text-muted" style="font-size:12px;">Scan subnet CIDR (contoh: 10.10.10.1/24), pilih Site/Group &amp; Trigger Ping/SNMP, lalu Adopt All</div>
+        </div>
+        <button class="icon-close" onclick="closeScanModal()"><i data-feather="x"></i></button>
+      </div>
+      <div class="modal-body" style="max-height:78vh;overflow-y:auto;">
+        <div class="grid-3" style="margin-bottom:12px;">
+          <div class="form-group" style="margin-bottom:0;">
+            <label>Blok IP / Subnet (CIDR) *</label>
+            <input type="text" id="scanCidr" class="form-control mono" placeholder="10.10.10.1/24" value="10.10.10.1/24" />
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>Tipe Perangkat Adopt *</label>
+            <select id="scanDeviceType" class="form-control">
+              <option value="access_point">Access Point (UniFi / lainnya)</option>
+              <option value="switch_manage">Switch Manage</option>
+              <option value="router">Router (MikroTik / lainnya)</option>
+            </select>
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>Target Site / Group *</label>
+            <select id="scanSiteSelect" class="form-control"></select>
+          </div>
+        </div>
+
+        <div class="grid-3" style="margin-bottom:12px;">
+          <div class="form-group" style="margin-bottom:0;">
+            <label>Trigger Monitoring (Massal)</label>
+            <select id="scanProbeMode" class="form-control">
+              <option value="ping">ICMP Ping (Real-time 15 dtk)</option>
+              <option value="snmp">SNMP v2c (UDP 161)</option>
+              <option value="ping_snmp">Ping + SNMP (Gabungan)</option>
+            </select>
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>SNMP Community</label>
+            <input type="text" id="scanSnmpComm" class="form-control mono" value="public" placeholder="public" />
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>Paksa / Sesuaikan Model (opsional)</label>
+            <input type="text" id="scanForceModel" class="form-control" placeholder="Misal: UAP-AC-Pro (kosong=auto)" />
+          </div>
+        </div>
+
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:14px;flex-wrap:wrap;">
+          <input type="text" id="scanDefaultLoc" class="form-control" style="max-width:260px;" placeholder="Lokasi default (misal: Gedung Faperta)" />
+          <button type="button" class="btn btn-primary" id="btnStartScan" onclick="runNetworkScan()">
+            <i data-feather="search"></i> Scan Blok IP Sekarang
+          </button>
+          <span class="text-muted" style="font-size:12.5px;" id="scanStatusText"></span>
+        </div>
+
+        <div id="scanResultsContainer">
+          <p class="text-muted" style="text-align:center;padding:24px;">Masukkan blok IP (misal <code>10.10.10.1/24</code>) lalu klik <strong>Scan Blok IP Sekarang</strong>.</p>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-light" onclick="closeScanModal()">Tutup</button>
+        <button type="button" class="btn btn-success hidden" id="btnBulkAdopt" onclick="submitBulkAdopt()">
+          <i data-feather="check-circle"></i> Adopt All Terpilih
+        </button>
       </div>
     </div>
   </div>

@@ -26,6 +26,17 @@ const state = {
   logRefreshTimer: null,
   pingLines: [],
   downNotifiedAt: {},
+  registerTab: 'pc_laptop',
+  logFilterCategory: 'all',
+  logFilterSite: 'all',
+  logFilterLevel: 'all',
+  globalLogs: [],
+  scannedHosts: [],
+  livePingPoints: [],
+  livePingChart: null,
+  lastLiveState: null,
+  downStartedAt: null,
+  liveOutageEvents: [],
 };
 
 // -------------------- Theme (Light / Dark) --------------------
@@ -69,11 +80,16 @@ function showDownAlertToast(d) {
 
 function checkDownDeviceNotifications(devices) {
   const now = Date.now();
-  const downRegistered = devices.filter(
-    (d) => d.adopted !== false && !d.online && !(d.down_mute_note && d.down_mute_note.trim())
+  // Notifikasi DOWN khusus untuk Access Point, Switch Manage, dan Router yang sudah terdaftar
+  const downInfra = devices.filter(
+    (d) =>
+      isNetworkInfraType(d.device_type) &&
+      d.adopted !== false &&
+      !d.online &&
+      !(d.down_mute_note && d.down_mute_note.trim())
   );
   let shown = 0;
-  for (const d of downRegistered) {
+  for (const d of downInfra) {
     if (shown >= 2) break;
     const lastTs = state.downNotifiedAt[d.mac_address] || 0;
     if (now - lastTs >= 40000) {
@@ -617,7 +633,7 @@ function renderCurrentView() {
   else if (state.view === 'register') renderRegister(root);
   else if (state.view === 'sites') renderSites(root);
   else if (state.view === 'network') renderNetwork(root);
-  else if (state.view === 'alerts') renderAlerts(root);
+  else if (state.view === 'logs' || state.view === 'alerts') renderLogs(root);
   else if (state.view === 'agent') renderAgentGuide(root);
   else if (state.view === 'users') renderUsers(root);
 
@@ -640,15 +656,84 @@ function renderDashboard(root) {
   };
   const list = filteredDevices();
 
+  // Compute complete breakdown by category
+  const aps = state.devices.filter((d) => d.device_type === 'access_point');
+  const apUp = aps.filter((d) => d.online).length;
+  const apDown = aps.length - apUp;
+
+  const netDevs = state.devices.filter((d) => d.device_type === 'switch_manage' || d.device_type === 'router');
+  const netUp = netDevs.filter((d) => d.online).length;
+  const netDown = netDevs.length - netUp;
+
+  const pcs = state.devices.filter((d) => d.device_type === 'pc' || d.device_type === 'laptop');
+  const pcUp = pcs.filter((d) => d.online).length;
+  const pcDown = pcs.length - pcUp;
+
+  // Per-site complete breakdown
+  const allSiteNames = [
+    ...new Set([...state.sites.map((x) => x.name), ...state.devices.map((d) => d.department)]),
+  ].filter(Boolean).sort();
+
+  const siteSummaryRows = allSiteNames
+    .map((siteName) => {
+      const sd = state.devices.filter((d) => d.department === siteName);
+      const sAp = sd.filter((d) => d.device_type === 'access_point');
+      const sApUp = sAp.filter((d) => d.online).length;
+      const sApDown = sAp.length - sApUp;
+
+      const sNet = sd.filter((d) => d.device_type === 'switch_manage' || d.device_type === 'router');
+      const sNetUp = sNet.filter((d) => d.online).length;
+      const sNetDown = sNet.length - sNetUp;
+
+      const sPc = sd.filter((d) => d.device_type === 'pc' || d.device_type === 'laptop');
+      const sPcUp = sPc.filter((d) => d.online).length;
+      const sPcDown = sPc.length - sPcUp;
+
+      const scored = sd.filter((d) => d.overall_health);
+      const avgScore = scored.length
+        ? Math.round(scored.reduce((acc, d) => acc + d.overall_health.score, 0) / scored.length)
+        : 0;
+      const hasDownInfra = sApDown > 0 || sNetDown > 0;
+
+      return `
+        <tr>
+          <td>
+            <strong style="color:var(--text-main);">${esc(siteName)}</strong>
+            <div class="text-muted" style="font-size:11.5px;">Total ${sd.length} perangkat</div>
+          </td>
+          <td>
+            <strong>${sAp.length}</strong> AP &nbsp;
+            <span class="badge badge-high">${sApUp} UP</span>
+            ${sApDown > 0 ? `<span class="badge badge-emergency">${sApDown} DOWN</span>` : `<span class="badge badge-neutral">0 DOWN</span>`}
+          </td>
+          <td>
+            <strong>${sNet.length}</strong> Unit &nbsp;
+            <span class="badge badge-high">${sNetUp} UP</span>
+            ${sNetDown > 0 ? `<span class="badge badge-emergency">${sNetDown} DOWN</span>` : `<span class="badge badge-neutral">0 DOWN</span>`}
+          </td>
+          <td>
+            <strong>${sPc.length}</strong> Unit &nbsp;
+            <span class="badge badge-high">${sPcUp} UP</span>
+            <span class="badge badge-neutral">${sPcDown} DOWN</span>
+          </td>
+          <td>${scored.length ? healthPercentBadge({ score: avgScore, category: avgScore >= 80 ? 'high_performance' : avgScore >= 50 ? 'medium_performance' : avgScore >= 30 ? 'low_performance' : 'emergency', label: `${avgScore}%` }) : '-'}</td>
+          <td>
+            ${hasDownInfra ? '<span class="badge badge-emergency">Ada AP/Switch DOWN</span>' : '<span class="badge badge-high">Normal</span>'}
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+
   root.innerHTML = `
     <div class="page-header">
       <div>
-        <h3 class="page-title">Dashboard Pemantauan Hardware Instansi</h3>
-        <p class="page-subtitle">Status real-time kondisi PC &amp; Laptop dalam blok jaringan LAN terdaftar</p>
+        <h3 class="page-title">Dashboard Ulasan Lengkap Infrastruktur &amp; Hardware</h3>
+        <p class="page-subtitle">Ringkasan real-time Access Point, Switch Manage, Router, dan PC/Laptop per Site / Group</p>
       </div>
       <div class="header-actions">
-        <button class="btn btn-light" onclick="navigate('network')">
-          <i data-feather="terminal"></i> Script MikroTik
+        <button class="btn btn-light" onclick="openScanModal('access_point')">
+          <i data-feather="search"></i> Scan Blok IP
         </button>
         <button class="btn btn-primary" onclick="navigate('register')">
           <i data-feather="plus"></i> Daftarkan Perangkat
@@ -660,13 +745,13 @@ function renderDashboard(root) {
       <div class="card">
         <div class="card-body">
           <div class="card-header-flex" style="margin-bottom:8px;">
-            <span class="card-title">Total Perangkat</span>
-            <div class="kpi-icon-box primary"><i data-feather="monitor"></i></div>
+            <span class="card-title">Total Access Point</span>
+            <div class="kpi-icon-box success"><i data-feather="wifi"></i></div>
           </div>
-          <div class="kpi-value">${s.total_devices}</div>
+          <div class="kpi-value">${aps.length}</div>
           <div class="kpi-meta">
-            <span class="power-badge on"><span class="power-dot"></span> ${s.online_devices} UP</span>
-            <span class="power-badge off"><span class="power-dot"></span> ${s.offline_devices} DOWN</span>
+            <span class="power-badge on"><span class="power-dot"></span> ${apUp} UP</span>
+            <span class="badge ${apDown > 0 ? 'badge-emergency' : 'badge-neutral'}">${apDown} DOWN</span>
           </div>
         </div>
       </div>
@@ -674,33 +759,64 @@ function renderDashboard(root) {
       <div class="card">
         <div class="card-body">
           <div class="card-header-flex" style="margin-bottom:8px;">
-            <span class="card-title">High Performance</span>
-            <div class="kpi-icon-box success"><i data-feather="check-circle"></i></div>
+            <span class="card-title">Switch &amp; Router</span>
+            <div class="kpi-icon-box primary"><i data-feather="server"></i></div>
           </div>
-          <div class="kpi-value" style="color:var(--success)">${s.high_performance_count}</div>
-          <div class="kpi-meta">Skor 80–100% &bull; Perangkat Aman</div>
+          <div class="kpi-value">${netDevs.length}</div>
+          <div class="kpi-meta">
+            <span class="power-badge on"><span class="power-dot"></span> ${netUp} UP</span>
+            <span class="badge ${netDown > 0 ? 'badge-emergency' : 'badge-neutral'}">${netDown} DOWN</span>
+          </div>
         </div>
       </div>
 
       <div class="card">
         <div class="card-body">
           <div class="card-header-flex" style="margin-bottom:8px;">
-            <span class="card-title">Medium &amp; Low</span>
-            <div class="kpi-icon-box warning"><i data-feather="activity"></i></div>
+            <span class="card-title">PC &amp; Laptop</span>
+            <div class="kpi-icon-box warning"><i data-feather="monitor"></i></div>
           </div>
-          <div class="kpi-value" style="color:var(--warning-dark)">${s.medium_performance_count + s.low_performance_count}</div>
-          <div class="kpi-meta">${s.medium_performance_count} Medium (50–79%) &bull; ${s.low_performance_count} Low (30–49%)</div>
+          <div class="kpi-value">${pcs.length}</div>
+          <div class="kpi-meta">
+            <span class="power-badge on"><span class="power-dot"></span> ${pcUp} UP</span>
+            <span class="power-badge off"><span class="power-dot"></span> ${pcDown} DOWN</span>
+          </div>
         </div>
       </div>
 
       <div class="card">
         <div class="card-body">
           <div class="card-header-flex" style="margin-bottom:8px;">
-            <span class="card-title">Status Darurat</span>
+            <span class="card-title">Darurat &amp; Kesehatan</span>
             <div class="kpi-icon-box danger"><i data-feather="alert-octagon"></i></div>
           </div>
-          <div class="kpi-value" style="color:var(--danger)">${s.emergency_count}</div>
-          <div class="kpi-meta">Skor &lt; 30% &bull; Rata-rata Suhu ${s.average_cpu_temp}°C</div>
+          <div class="kpi-value" style="color:${s.emergency_count > 0 ? 'var(--danger)' : 'var(--success)'};">${s.average_health_score}%</div>
+          <div class="kpi-meta">${s.emergency_count} Darurat &bull; ${s.low_performance_count} Low &bull; ${s.high_performance_count} Aman</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Ulasan Lengkap Per Site / Group -->
+    <div class="card">
+      <div class="card-body">
+        <div class="card-header-flex">
+          <span class="card-title"><i data-feather="map-pin"></i> Ulasan Lengkap Per Site / Group (Access Point, Switch/Router &amp; PC/Laptop)</span>
+          <span class="badge badge-primary">${allSiteNames.length} Site Aktif</span>
+        </div>
+        <div class="table-responsive">
+          <table class="noble-table">
+            <thead>
+              <tr>
+                <th>Site / Group</th>
+                <th>Access Point (UP / DOWN)</th>
+                <th>Switch &amp; Router (UP / DOWN)</th>
+                <th>PC &amp; Laptop (UP / DOWN)</th>
+                <th>Rata-rata</th>
+                <th>Status Site</th>
+              </tr>
+            </thead>
+            <tbody>${siteSummaryRows || '<tr><td colspan="6" class="text-muted" style="text-align:center;">Belum ada data site.</td></tr>'}</tbody>
+          </table>
         </div>
       </div>
     </div>
@@ -709,8 +825,8 @@ function renderDashboard(root) {
       <div class="card col-7">
         <div class="card-body">
           <div class="card-header-flex">
-            <span class="card-title"><i data-feather="bar-chart-2"></i> Skor Kesehatan &amp; Suhu CPU per Perangkat</span>
-            <span class="badge badge-primary">Rata-rata Kesehatan: ${s.average_health_score}%</span>
+            <span class="card-title"><i data-feather="bar-chart-2"></i> Skor Kesehatan &amp; Suhu per Perangkat</span>
+            <span class="badge badge-primary">Total ${s.total_devices} Perangkat (${s.online_devices} UP)</span>
           </div>
           <div id="fleetBarChart" style="min-height:285px;"></div>
         </div>
@@ -730,7 +846,7 @@ function renderDashboard(root) {
       <div class="card-body">
         <div class="card-header-flex">
           <span class="card-title"><i data-feather="list"></i> Daftar Monitoring Perangkat Real-time</span>
-          <button class="btn btn-outline-primary btn-sm" onclick="navigate('devices')">Lihat Semua &amp; Filter</button>
+          <button class="btn btn-outline-primary btn-sm" onclick="navigate('devices')">Lihat PC &amp; Laptop</button>
         </div>
         ${renderDeviceTableHtml(list)}
       </div>
@@ -743,6 +859,9 @@ function renderDashboard(root) {
 function initDashboardCharts(stats) {
   const barEl = document.getElementById('fleetBarChart');
   const donutEl = document.getElementById('healthDonutChart');
+  const isDark = document.body.classList.contains('dark-theme');
+  const gridColor = isDark ? '#172340' : '#f1f3f5';
+  const labelColor = isDark ? '#9aa7c0' : '#7987a1';
 
   if (barEl && window.ApexCharts) {
     const sample = state.devices.slice(0, 12);
@@ -751,25 +870,27 @@ function initDashboardCharts(stats) {
     const temps = sample.map((d) => Math.round(d.latest_telemetry?.cpu_diag?.temperature_c ?? 0));
 
     state.charts.fleetBar = new ApexCharts(barEl, {
-      chart: { type: 'bar', height: 280, toolbar: { show: false }, fontFamily: 'Roboto, sans-serif' },
+      chart: { type: 'bar', height: 280, toolbar: { show: false }, fontFamily: 'Roboto, sans-serif', background: 'transparent' },
+      theme: { mode: isDark ? 'dark' : 'light' },
       series: [
         { name: 'Skor Kesehatan (%)', data: scores },
-        { name: 'Suhu CPU (°C)', data: temps },
+        { name: 'Suhu (°C)', data: temps },
       ],
       colors: ['#6571ff', '#ff3366'],
       plotOptions: { bar: { borderRadius: 4, columnWidth: '48%' } },
       dataLabels: { enabled: false },
-      xaxis: { categories: labels, labels: { style: { colors: '#7987a1', fontSize: '11px' } } },
-      yaxis: { max: 100, labels: { style: { colors: '#7987a1' } } },
-      grid: { borderColor: '#f1f3f5' },
-      legend: { position: 'top' },
+      xaxis: { categories: labels, labels: { style: { colors: labelColor, fontSize: '11px' } } },
+      yaxis: { max: 100, labels: { style: { colors: labelColor } } },
+      grid: { borderColor: gridColor },
+      legend: { position: 'top', labels: { colors: labelColor } },
     });
     state.charts.fleetBar.render();
   }
 
   if (donutEl && window.ApexCharts) {
     state.charts.healthDonut = new ApexCharts(donutEl, {
-      chart: { type: 'donut', height: 280, fontFamily: 'Roboto, sans-serif' },
+      chart: { type: 'donut', height: 280, fontFamily: 'Roboto, sans-serif', background: 'transparent' },
+      theme: { mode: isDark ? 'dark' : 'light' },
       labels: ['High (80–100%)', 'Medium (50–79%)', 'Low (30–49%)', 'Darurat (<30%)'],
       series: [
         stats.high_performance_count,
@@ -778,7 +899,7 @@ function initDashboardCharts(stats) {
         stats.emergency_count,
       ],
       colors: ['#05a34a', '#fbbc06', '#f97316', '#ff3366'],
-      legend: { position: 'bottom' },
+      legend: { position: 'bottom', labels: { colors: labelColor } },
       plotOptions: {
         pie: {
           donut: {
@@ -788,6 +909,7 @@ function initDashboardCharts(stats) {
               total: {
                 show: true,
                 label: 'Rata-rata',
+                color: labelColor,
                 formatter: () => `${stats.average_health_score}%`,
               },
             },
@@ -867,7 +989,7 @@ function renderDeviceTableHtml(list) {
       const isAdopted = d.adopted !== false;
 
       return `
-        <tr style="${!isAdopted ? 'background:#fffdf2;' : ''}">
+        <tr class="${!isAdopted ? 'row-pending' : ''}">
           <td>
             ${powerStatusBadge(d.online)}
             <div class="text-muted" style="font-size:11px;margin-top:3px;">${formatTimeAgo(d.last_seen)}</div>
@@ -1067,7 +1189,10 @@ function renderAccessPoints(root) {
         <p class="page-subtitle">Pemantauan agentless kondisi Access Point (UP/DOWN, Ping, Uplink Gigabit, Client, Suhu &amp; PoE)</p>
       </div>
       <div class="header-actions">
-        <button class="btn btn-primary" onclick="state.defaultRegisterType='access_point'; navigate('register')">
+        <button class="btn btn-light" onclick="openScanModal('access_point')">
+          <i data-feather="search"></i> Scan Blok IP &amp; Adopt Massal
+        </button>
+        <button class="btn btn-primary" onclick="state.registerTab='access_point'; navigate('register')">
           <i data-feather="plus"></i> Tambah Access Point
         </button>
       </div>
@@ -1181,11 +1306,11 @@ function renderNetworkDevices(root) {
         <p class="page-subtitle">Pemantauan agentless Switch Manage &amp; Router (UP/DOWN, Ping, Port Manajemen 8291/22/80/443, Uplink &amp; Kesehatan)</p>
       </div>
       <div class="header-actions">
-        <button class="btn btn-light" onclick="state.defaultRegisterType='switch_manage'; navigate('register')">
-          <i data-feather="plus"></i> Tambah Switch Manage
+        <button class="btn btn-light" onclick="openScanModal('switch_manage')">
+          <i data-feather="search"></i> Scan Blok IP &amp; Adopt Massal
         </button>
-        <button class="btn btn-primary" onclick="state.defaultRegisterType='router'; navigate('register')">
-          <i data-feather="plus"></i> Tambah Router
+        <button class="btn btn-primary" onclick="state.registerTab='switch_router'; navigate('register')">
+          <i data-feather="plus"></i> Tambah Switch / Router
         </button>
       </div>
     </div>
@@ -1406,7 +1531,7 @@ function renderHardwareDiagnosticsGrid(t, deviceType) {
     .map((g, idx) => {
       const spec = t.specs.gpus[idx];
       return `
-        <div style="padding:10px 12px;border:1px solid var(--border-color);border-radius:6px;margin-bottom:10px;background:#fafbfd;">
+        <div class="sub-card" style="padding:10px 12px;margin-bottom:10px;">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
             <div>
               <strong>${esc(g.name)}</strong>
@@ -1457,7 +1582,7 @@ function renderHardwareDiagnosticsGrid(t, deviceType) {
         : allParts.filter((p) => p.disk_name && s.name.toLowerCase().includes(p.disk_name.toLowerCase()));
 
       return `
-        <div style="padding:14px 16px;border:1px solid var(--border-color);border-radius:6px;margin-bottom:14px;background:#fafbfd;">
+        <div class="sub-card" style="padding:14px 16px;margin-bottom:14px;">
           <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
             <div>
               <strong style="font-size:14.5px;">Storage #${idx + 1}: ${esc(s.name)} — ${esc(s.model)}</strong>
@@ -1802,39 +1927,88 @@ function renderInfraDiagnosticsCard(t, deviceType) {
   `;
 }
 
-// -------------------- View: Register Device --------------------
+// -------------------- View: Register Device (Separated by Category) --------------------
 function renderRegister(root) {
   const defaultCidr = state.networks[0]?.cidr || '10.10.10.0/24';
-  const defType = state.defaultRegisterType || 'pc';
+  const tab = state.registerTab || 'pc_laptop';
+  const isPc = tab === 'pc_laptop';
+  const isAp = tab === 'access_point';
+  const isNet = tab === 'switch_router';
+
+  const typeSelectHtml = isPc
+    ? `<select id="regType" class="form-control">
+         <option value="pc">Komputer (PC Desktop)</option>
+         <option value="laptop">Laptop / Notebook</option>
+       </select>`
+    : isAp
+    ? `<select id="regType" class="form-control">
+         <option value="access_point" selected>Access Point (UniFi / TP-Link / Ruijie / lainnya)</option>
+       </select>`
+    : `<select id="regType" class="form-control">
+         <option value="switch_manage">Switch Manage (MikroTik / Linksys / Cisco / TP-Link)</option>
+         <option value="router">Router (MikroTik / Cisco / lainnya)</option>
+       </select>`;
+
+  const namePlaceholder = isPc
+    ? 'Contoh: Dr. Ahmad Fauzi'
+    : isAp
+    ? 'Contoh: UAP-AC-Pro Lt 1 Depan Kajur'
+    : 'Contoh: Switch Linksys LGS310MPC / Router Core FT';
+
   root.innerHTML = `
     <div class="page-header">
       <div>
-        <h3 class="page-title">Registrasi Perangkat (PC, Laptop, Access Point, Switch &amp; Router)</h3>
-        <p class="page-subtitle">Satu formulir terpadu untuk mendaftarkan komputer, laptop, Access Point (UniFi/lainnya), Switch Manage, dan Router (MikroTik/lainnya)</p>
+        <h3 class="page-title">Registrasi Perangkat Per Kategori</h3>
+        <p class="page-subtitle">Pilih kategori perangkat yang ingin didaftarkan agar data tidak tercampur</p>
       </div>
+      ${
+        !isPc
+          ? `<button class="btn btn-light" onclick="openScanModal('${isAp ? 'access_point' : 'switch_manage'}')">
+               <i data-feather="search"></i> Scan Blok IP &amp; Adopt Massal
+             </button>`
+          : ''
+      }
+    </div>
+
+    <div class="tab-bar">
+      <button type="button" class="tab-btn ${isPc ? 'active' : ''}" onclick="state.registerTab='pc_laptop'; renderCurrentView();">
+        <i data-feather="monitor"></i> Registrasi PC &amp; Laptop
+      </button>
+      <button type="button" class="tab-btn ${isAp ? 'active' : ''}" onclick="state.registerTab='access_point'; renderCurrentView();">
+        <i data-feather="wifi"></i> Registrasi Access Point
+      </button>
+      <button type="button" class="tab-btn ${isNet ? 'active' : ''}" onclick="state.registerTab='switch_router'; renderCurrentView();">
+        <i data-feather="server"></i> Registrasi Switch Manage &amp; Router
+      </button>
     </div>
 
     <div class="grid-12">
       <div class="card col-7">
         <div class="card-body">
-          <div class="card-title" style="margin-bottom:16px;"><i data-feather="plus-circle"></i> Formulir Pendaftaran Perangkat</div>
+          <div class="card-title" style="margin-bottom:16px;">
+            <i data-feather="${isPc ? 'monitor' : isAp ? 'wifi' : 'server'}"></i>
+            ${isPc ? 'Formulir Registrasi PC & Laptop' : isAp ? 'Formulir Registrasi Access Point (UniFi / lainnya)' : 'Formulir Registrasi Switch Manage & Router'}
+          </div>
           <form onsubmit="submitRegisterDevice(event)">
             <div class="form-grid-2">
               <div class="form-group">
                 <label>Tipe Perangkat *</label>
-                <select id="regType" class="form-control">
-                  <option value="pc" ${defType === 'pc' ? 'selected' : ''}>Komputer (PC Desktop)</option>
-                  <option value="laptop" ${defType === 'laptop' ? 'selected' : ''}>Laptop / Notebook</option>
-                  <option value="access_point" ${defType === 'access_point' ? 'selected' : ''}>Access Point (UniFi / TP-Link / Ruijie / lainnya)</option>
-                  <option value="switch_manage" ${defType === 'switch_manage' ? 'selected' : ''}>Switch Manage (MikroTik / Cisco / TP-Link / lainnya)</option>
-                  <option value="router" ${defType === 'router' ? 'selected' : ''}>Router (MikroTik / Cisco / lainnya)</option>
-                </select>
+                ${typeSelectHtml}
               </div>
               <div class="form-group">
-                <label>Nama Operator / Nama Perangkat *</label>
-                <input type="text" id="regOperator" class="form-control" placeholder="Contoh: Dr. Ahmad / AP-UniFi-Lt2 / Router-Core-FT" required />
+                <label>${isPc ? 'Nama Operator / Pemakai *' : 'Nama Perangkat *'}</label>
+                <input type="text" id="regOperator" class="form-control" placeholder="${namePlaceholder}" required />
               </div>
             </div>
+
+            ${
+              !isPc
+                ? `<div class="form-group">
+                     <label>Model Perangkat (opsional — paksa/sesuaikan model)</label>
+                     <input type="text" id="regModel" class="form-control" placeholder="${isAp ? 'Contoh: UAP-AC-Pro / UniFi U6-Pro / EAP650' : 'Contoh: Linksys LGS310MPC / MikroTik RB5009'}" />
+                   </div>`
+                : ''
+            }
 
             <div class="form-grid-2">
               <div class="form-group">
@@ -1842,8 +2016,8 @@ function renderRegister(root) {
                 <input type="text" id="regMac" class="form-control mono" placeholder="AA:BB:CC:DD:EE:FF" required />
               </div>
               <div class="form-group">
-                <label>Static IP LAN (MikroTik) *</label>
-                <input type="text" id="regIp" class="form-control mono" placeholder="192.168.10.50" required />
+                <label>Static IP LAN *</label>
+                <input type="text" id="regIp" class="form-control mono" placeholder="10.10.10.50" required />
               </div>
             </div>
 
@@ -1865,24 +2039,28 @@ function renderRegister(root) {
               <input type="text" id="regSubnet" class="form-control mono" value="${esc(defaultCidr)}" required />
             </div>
 
-            <div class="form-grid-2">
-              <div class="form-group">
-                <label>Trigger Monitoring (AP / Switch / Router)</label>
-                <select id="regProbeMode" class="form-control">
-                  <option value="ping">ICMP Ping (Real-time tiap 15 dtk)</option>
-                  <option value="snmp">SNMP v2c (UDP 161)</option>
-                  <option value="ping_snmp">Ping + SNMP (Gabungan)</option>
-                </select>
-              </div>
-              <div class="form-group">
-                <label>SNMP Community (jika pakai SNMP)</label>
-                <input type="text" id="regSnmpComm" class="form-control mono" value="public" placeholder="public" />
-              </div>
-            </div>
+            ${
+              !isPc
+                ? `<div class="form-grid-2">
+                     <div class="form-group">
+                       <label>Trigger Monitoring Real-time</label>
+                       <select id="regProbeMode" class="form-control">
+                         <option value="ping">ICMP Ping (Real-time tiap 15 dtk)</option>
+                         <option value="snmp">SNMP v2c (UDP 161)</option>
+                         <option value="ping_snmp">Ping + SNMP (Gabungan)</option>
+                       </select>
+                     </div>
+                     <div class="form-group">
+                       <label>SNMP Community</label>
+                       <input type="text" id="regSnmpComm" class="form-control mono" value="public" placeholder="public" />
+                     </div>
+                   </div>`
+                : ''
+            }
 
             <div class="form-group">
-              <label>Catatan Perangkat</label>
-              <textarea id="regNotes" class="form-control" rows="2" placeholder="Contoh: PC operator keuangan, jalur LAN port 12"></textarea>
+              <label>Catatan</label>
+              <textarea id="regNotes" class="form-control" rows="2" placeholder="Opsional"></textarea>
             </div>
 
             <button type="submit" class="btn btn-primary">
@@ -1894,12 +2072,19 @@ function renderRegister(root) {
 
       <div class="card col-5">
         <div class="card-body">
-          <div class="card-title" style="margin-bottom:14px;"><i data-feather="info"></i> Alur Registrasi &amp; IP Static</div>
-          <ol style="padding-left:18px;display:flex;flex-direction:column;gap:10px;font-size:13.5px;color:#495057;">
-            <li><strong>MAC Address Bersifat Permanen:</strong> Digunakan sebagai identitas unik perangkat keras yang tidak berubah meskipun IP atau operator diperbarui.</li>
-            <li><strong>Static IP LAN via MikroTik:</strong> Setelah perangkat didaftarkan di sini, buka menu <em>Blok IP &amp; MikroTik</em> untuk menyalin perintah DHCP Static Lease secara otomatis.</li>
-            <li><strong>Validasi Satu Network:</strong> Agent yang berjalan di PC/Laptop hanya akan diterima server jika MAC terdaftar dan berada di dalam blok IP instansi yang diizinkan.</li>
-          </ol>
+          <div class="card-title" style="margin-bottom:14px;"><i data-feather="info"></i> Panduan Kategori Ini</div>
+          ${
+            isPc
+              ? `<ol style="padding-left:18px;display:flex;flex-direction:column;gap:10px;font-size:13.5px;">
+                   <li><strong>PC &amp; Laptop</strong> dipantau melalui <code>diagnode-agent.exe</code> untuk membaca spesifikasi lengkap &amp; kesehatan hardware real-time.</li>
+                   <li>Atau langsung jalankan installer 1-baris di menu <em>Panduan Agent</em> agar perangkat muncul otomatis untuk di-<strong>Adopt</strong>.</li>
+                 </ol>`
+              : `<ol style="padding-left:18px;display:flex;flex-direction:column;gap:10px;font-size:13.5px;">
+                   <li><strong>Tanpa Install Agent:</strong> Server otomatis memantau <strong>UP / DOWN</strong> setiap <strong>15 detik</strong> menggunakan <strong>Ping</strong> atau <strong>SNMP v2c</strong>.</li>
+                   <li>Jika ingin mendaftarkan banyak perangkat sekaligus dalam 1 blok IP (misal <code>10.10.10.1/24</code>), gunakan tombol <strong>Scan Blok IP &amp; Adopt Massal</strong> di atas!</li>
+                   <li>Jika perangkat DOWN, notifikasi otomatis muncul dan hanya berhenti setelah Anda memberi catatan alasan.</li>
+                 </ol>`
+          }
         </div>
       </div>
     </div>
@@ -1986,55 +2171,175 @@ async function renderNetwork(root) {
   if (window.feather) feather.replace();
 }
 
-// -------------------- View: Alerts & Emergency --------------------
-function renderAlerts(root) {
-  const alerts = filteredDevices(true);
+// -------------------- View: Global Log (All Categories + Filters) --------------------
+async function renderLogs(root) {
+  let logs = state.globalLogs || [];
+  try {
+    logs = await fetchJSON('/api/logs?limit=250');
+    state.globalLogs = logs;
+  } catch (_) {}
+
+  const siteNames = [...new Set([...state.sites.map((s) => s.name), ...state.devices.map((d) => d.department)])].filter(Boolean).sort();
+
+  const downInfra = state.devices.filter((d) => isNetworkInfraType(d.device_type) && !d.online);
+  const lowPc = state.devices.filter(
+    (d) =>
+      (d.device_type === 'pc' || d.device_type === 'laptop') &&
+      d.overall_health &&
+      (d.overall_health.category === 'emergency' || d.overall_health.category === 'low_performance')
+  );
+
+  const filtered = logs.filter((l) => {
+    if (state.logFilterCategory === 'access_point' && l.device_type !== 'access_point') return false;
+    if (state.logFilterCategory === 'switch_router' && l.device_type !== 'switch_manage' && l.device_type !== 'router') return false;
+    if (state.logFilterCategory === 'pc_laptop' && l.device_type !== 'pc' && l.device_type !== 'laptop') return false;
+    if (state.logFilterCategory === 'transition' && l.category !== 'TRANSITION') return false;
+    if (state.logFilterSite !== 'all' && l.department !== state.logFilterSite) return false;
+    if (state.logFilterLevel !== 'all' && l.level !== state.logFilterLevel) return false;
+    if (state.searchQuery) {
+      const hay = `${l.device_name} ${l.device_ip} ${l.device_mac} ${l.department} ${l.message}`.toLowerCase();
+      if (!hay.includes(state.searchQuery)) return false;
+    }
+    return true;
+  });
+
+  const rowsHtml = filtered
+    .map((l) => {
+      const lvlBadge =
+        l.level === 'ERROR'
+          ? '<span class="badge badge-emergency">ERROR</span>'
+          : l.level === 'WARN'
+          ? '<span class="badge badge-medium">WARN</span>'
+          : '<span class="badge badge-high">INFO</span>';
+      const tsStr = new Date(l.timestamp).toLocaleString('id-ID', {
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+      return `
+        <tr>
+          <td class="mono" style="white-space:nowrap;font-size:12px;">${tsStr}</td>
+          <td>${lvlBadge}</td>
+          <td>${deviceTypeBadge(l.device_type)}</td>
+          <td>
+            <div style="font-weight:500;">${esc(l.device_name)}</div>
+            <div class="mono text-muted" style="font-size:11px;">${esc(l.device_ip)} &bull; ${esc(l.department)}</div>
+          </td>
+          <td><span class="badge badge-neutral mono">${esc(l.category)}</span></td>
+          <td style="font-size:12.5px;">${esc(l.message)}</td>
+          <td>
+            <button class="btn btn-light btn-sm" onclick="openLogModal('${esc(l.device_mac)}')">Live</button>
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+
   root.innerHTML = `
     <div class="page-header">
       <div>
-        <h3 class="page-title">Peringatan Darurat &amp; Low Performance</h3>
-        <p class="page-subtitle">Perangkat dengan skor kesehatan di bawah 50% yang memerlukan tindakan segera</p>
+        <h3 class="page-title">Pusat Log &amp; Peringatan Sistem</h3>
+        <p class="page-subtitle">Log menyeluruh Access Point DOWN/UP, Switch &amp; Router DOWN/UP, serta kesehatan PC/Laptop yang menurun/darurat</p>
+      </div>
+      <button class="btn btn-light btn-sm" onclick="renderCurrentView()">
+        <i data-feather="refresh-cw"></i> Refresh Log
+      </button>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex" style="margin-bottom:8px;">
+            <span class="card-title"><i data-feather="wifi-off"></i> Access Point / Switch / Router Sedang DOWN (${downInfra.length})</span>
+          </div>
+          ${
+            !downInfra.length
+              ? '<span class="badge badge-high">Semua Access Point, Switch &amp; Router UP</span>'
+              : downInfra
+                  .map(
+                    (d) => `
+                    <div class="spec-row">
+                      <span>${deviceTypeBadge(d.device_type)} <strong>${esc(d.operator_name)}</strong> <span class="mono text-muted">(${esc(d.static_ip)})</span></span>
+                      <span>
+                        ${d.down_mute_note ? `<span class="badge badge-neutral">&#128263; ${esc(d.down_mute_note)}</span>` : `<button class="btn btn-danger-outline btn-sm" onclick="openDownNoteModal('${esc(d.mac_address)}')">Beri Catatan</button>`}
+                      </span>
+                    </div>
+                  `
+                  )
+                  .join('')
+          }
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex" style="margin-bottom:8px;">
+            <span class="card-title"><i data-feather="alert-triangle"></i> PC / Laptop Kesehatan Menurun &amp; Darurat (${lowPc.length})</span>
+          </div>
+          ${
+            !lowPc.length
+              ? '<span class="badge badge-high">Semua PC &amp; Laptop dalam kondisi aman</span>'
+              : lowPc
+                  .map(
+                    (d) => `
+                    <div class="spec-row">
+                      <span><strong>${esc(d.operator_name)}</strong> <span class="text-muted">(${esc(d.department)})</span></span>
+                      <span>${healthPercentBadge(d.overall_health)} <button class="btn btn-outline-primary btn-sm" style="margin-left:4px;" onclick="navigate('detail','${esc(d.mac_address)}')">Detail</button></span>
+                    </div>
+                  `
+                  )
+                  .join('')
+          }
+        </div>
       </div>
     </div>
 
-    ${
-      !alerts.length
-        ? `<div class="card"><div class="card-body" style="text-align:center;padding:40px;">
-             <span class="badge badge-high" style="font-size:14px;padding:8px 16px;">Semua Perangkat Terpantau Aman</span>
-           </div></div>`
-        : alerts
-            .map((d) => {
-              const h = d.overall_health;
-              const isCrit = h.category === 'emergency';
-              return `
-                <div class="card">
-                  <div class="card-body">
-                    <div class="card-header-flex">
-                      <div>
-                        <strong style="font-size:16px;">${esc(d.operator_name)}</strong>
-                        <span class="text-muted"> — ${esc(d.department)} (${esc(d.location)})</span>
-                        <div class="mono text-muted" style="font-size:12px;margin-top:2px;">
-                          MAC: ${esc(d.mac_address)} &bull; IP: ${esc(d.static_ip)}
-                        </div>
-                      </div>
-                      <div style="display:flex;align-items:center;gap:10px;">
-                        ${healthBadge(h)}
-                        <button class="btn btn-primary btn-sm" onclick="navigate('detail', '${esc(d.mac_address)}')">Periksa Detail</button>
-                      </div>
-                    </div>
-                    <div class="review-box ${isCrit ? 'emergency' : 'low'}" style="margin-bottom:0;">
-                      <strong>${esc(h.summary_review)}</strong>
-                      <ul class="rec-list">
-                        ${h.recommendations.map((r) => `<li><span>&bull;</span><span>${esc(r)}</span></li>`).join('')}
-                      </ul>
-                    </div>
-                  </div>
-                </div>
-              `;
-            })
-            .join('')
-    }
+    <div class="card">
+      <div class="card-body">
+        <div class="filter-bar">
+          <select class="form-control" style="max-width:240px;" onchange="state.logFilterCategory=this.value; renderCurrentView();">
+            <option value="all" ${state.logFilterCategory === 'all' ? 'selected' : ''}>Semua Kategori Perangkat</option>
+            <option value="access_point" ${state.logFilterCategory === 'access_point' ? 'selected' : ''}>Access Point (UniFi / lainnya)</option>
+            <option value="switch_router" ${state.logFilterCategory === 'switch_router' ? 'selected' : ''}>Switch Manage &amp; Router</option>
+            <option value="pc_laptop" ${state.logFilterCategory === 'pc_laptop' ? 'selected' : ''}>PC &amp; Laptop</option>
+            <option value="transition" ${state.logFilterCategory === 'transition' ? 'selected' : ''}>Hanya Event Putus / Kembali UP</option>
+          </select>
+
+          <select class="form-control" style="max-width:220px;" onchange="state.logFilterSite=this.value; renderCurrentView();">
+            <option value="all">Semua Site / Group</option>
+            ${siteNames.map((s) => `<option value="${esc(s)}" ${state.logFilterSite === s ? 'selected' : ''}>${esc(s)}</option>`).join('')}
+          </select>
+
+          <select class="form-control" style="max-width:150px;" onchange="state.logFilterLevel=this.value; renderCurrentView();">
+            <option value="all" ${state.logFilterLevel === 'all' ? 'selected' : ''}>Semua Level</option>
+            <option value="ERROR" ${state.logFilterLevel === 'ERROR' ? 'selected' : ''}>ERROR / DOWN</option>
+            <option value="WARN" ${state.logFilterLevel === 'WARN' ? 'selected' : ''}>WARN</option>
+            <option value="INFO" ${state.logFilterLevel === 'INFO' ? 'selected' : ''}>INFO</option>
+          </select>
+        </div>
+
+        <div class="table-responsive">
+          <table class="noble-table">
+            <thead>
+              <tr>
+                <th>Waktu Live</th>
+                <th>Level</th>
+                <th>Tipe</th>
+                <th>Perangkat / Site</th>
+                <th>Kategori</th>
+                <th>Detail Log</th>
+                <th>Aksi</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml || '<tr><td colspan="7" class="text-muted" style="text-align:center;padding:24px;">Tidak ada log yang cocok dengan filter.</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
   `;
+  if (window.feather) feather.replace();
 }
 
 // -------------------- View: Agent Guide --------------------
@@ -2216,6 +2521,7 @@ async function submitRegisterDevice(e) {
     notes: document.getElementById('regNotes').value,
     probe_mode: document.getElementById('regProbeMode')?.value || 'ping',
     snmp_community: document.getElementById('regSnmpComm')?.value || 'public',
+    device_model: document.getElementById('regModel')?.value?.trim() || '',
   };
   try {
     const dev = await fetchJSON('/api/devices', {
@@ -2253,6 +2559,7 @@ function openEditModal(mac) {
   document.getElementById('editSubnet').value = d.network_block;
   document.getElementById('editProbeMode').value = d.probe_mode || 'ping';
   document.getElementById('editSnmpComm').value = d.snmp_community || 'public';
+  document.getElementById('editDeviceModel').value = d.device_model || '';
   document.getElementById('editNotes').value = d.notes || '';
   document.getElementById('editModal').classList.remove('hidden');
 }
@@ -2279,28 +2586,109 @@ function closeAdoptModal() {
   document.getElementById('adoptModal').classList.add('hidden');
 }
 
-// -------------------- Real-time Ping & Agent Activity Log Modal --------------------
+// -------------------- Real-time Ping / SNMP Graph & Activity Log Modal --------------------
+function renderOutageTimeline(serverLogs = []) {
+  const el = document.getElementById('outageTimeline');
+  if (!el) return;
+  const serverTrans = serverLogs
+    .filter((l) => l.category === 'TRANSITION')
+    .slice(0, 12)
+    .map((l) => {
+      const ts = new Date(l.timestamp).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      const isDown = l.level === 'ERROR' || l.message.includes('PUTUS');
+      return `<div style="padding:5px 8px;border-left:3px solid ${isDown ? 'var(--danger)' : 'var(--success)'};margin-bottom:5px;border-radius:3px;background:${isDown ? 'rgba(255,51,102,0.1)' : 'rgba(5,163,74,0.1)'};">
+        <span class="mono" style="font-weight:700;">${ts}</span> — ${esc(l.message)}
+      </div>`;
+    });
+
+  const liveItems = state.liveOutageEvents.map(
+    (ev) => `<div style="padding:5px 8px;border-left:3px solid ${ev.type === 'DOWN' ? 'var(--danger)' : 'var(--success)'};margin-bottom:5px;border-radius:3px;background:${ev.type === 'DOWN' ? 'rgba(255,51,102,0.12)' : 'rgba(5,163,74,0.12)'};">
+      <span class="mono" style="font-weight:700;">${ev.time}</span> — <strong>${ev.type === 'DOWN' ? 'PUTUS (DOWN)' : 'KEMBALI UP'}</strong> ${esc(ev.detail)}
+    </div>`
+  );
+
+  const combined = [...liveItems, ...serverTrans];
+  el.innerHTML = combined.length
+    ? combined.join('')
+    : '<p class="text-muted" style="padding:10px 0;">Belum ada kejadian putus (DOWN) terdeteksi. Koneksi stabil.</p>';
+}
+
+function updateLivePingChart() {
+  const el = document.getElementById('livePingChart');
+  if (!el || !window.ApexCharts) return;
+  const isDark = document.body.classList.contains('dark-theme');
+  const pts = state.livePingPoints;
+
+  if (!state.livePingChart) {
+    state.livePingChart = new ApexCharts(el, {
+      chart: {
+        type: 'area',
+        height: 170,
+        animations: { enabled: true, dynamicAnimation: { speed: 350 } },
+        toolbar: { show: false },
+        background: 'transparent',
+        fontFamily: 'Roboto, sans-serif',
+      },
+      theme: { mode: isDark ? 'dark' : 'light' },
+      series: [{ name: 'Latency (ms)', data: pts.map((p) => p.y) }],
+      xaxis: { categories: pts.map((p) => p.x), labels: { style: { fontSize: '10px' } } },
+      yaxis: { min: 0, labels: { formatter: (v) => `${v} ms` } },
+      colors: ['#6571ff'],
+      stroke: { curve: 'smooth', width: 2 },
+      fill: { type: 'gradient', gradient: { opacityFrom: 0.35, opacityTo: 0.04 } },
+      markers: {
+        size: 4,
+        discrete: pts
+          .map((p, idx) => (!p.ok ? { seriesIndex: 0, dataPointIndex: idx, fillColor: '#ff3366', strokeColor: '#ff3366', size: 6 } : null))
+          .filter(Boolean),
+      },
+      grid: { borderColor: isDark ? '#172340' : '#edf0f5' },
+    });
+    state.livePingChart.render();
+  } else {
+    state.livePingChart.updateOptions({
+      xaxis: { categories: pts.map((p) => p.x) },
+      markers: {
+        size: 4,
+        discrete: pts
+          .map((p, idx) => (!p.ok ? { seriesIndex: 0, dataPointIndex: idx, fillColor: '#ff3366', strokeColor: '#ff3366', size: 6 } : null))
+          .filter(Boolean),
+      },
+    });
+    state.livePingChart.updateSeries([{ name: 'Latency (ms)', data: pts.map((p) => p.y) }]);
+  }
+}
+
 function openLogModal(mac) {
   const d = state.devices.find((x) => x.mac_address === mac);
   if (!d) return;
   state.logMac = mac;
   state.pingLines = [];
+  state.livePingPoints = [];
+  state.liveOutageEvents = [];
+  state.lastLiveState = d.online;
+  state.downStartedAt = d.online ? null : Date.now();
+  if (state.livePingChart) {
+    try { state.livePingChart.destroy(); } catch (_) {}
+    state.livePingChart = null;
+  }
 
   const targetIp = d.last_reported_ip || d.static_ip;
-  const agentTxt = d.online && d.latest_telemetry
+  const modeTxt = isNetworkInfraType(d.device_type)
+    ? `Trigger: ${(d.probe_mode || 'ping').toUpperCase().replace('_', '+')}`
+    : d.online && d.latest_telemetry
     ? 'Agent Ready (Aktif)'
-    : d.latest_telemetry
-    ? 'Agent Offline (Terinstall)'
-    : 'Agent Belum Terinstall';
+    : 'Agent Offline';
 
-  document.getElementById('logModalTitle').textContent = `Log & Live Ping — ${d.operator_name}`;
+  document.getElementById('logModalTitle').textContent = `Live Ping/SNMP Graphic & Log — ${d.operator_name}`;
   document.getElementById('logModalSubtitle').textContent =
-    `MAC: ${d.mac_address} | IP: ${targetIp} | ${agentTxt}`;
+    `MAC: ${d.mac_address} | IP: ${targetIp} | ${modeTxt}`;
   document.getElementById('pingConsole').textContent =
-    `Siap memantau PING ke ${targetIp}. Klik "Ping Sekali" atau "Mulai Auto-Ping (3 dtk)".`;
+    `Siap memantau ${modeTxt} ke ${targetIp}. Klik "Cek Sekali" atau "Mulai Live Ping/SNMP (3 dtk)".`;
   document.getElementById('pingLiveStatus').innerHTML = '';
   document.getElementById('logModal').classList.remove('hidden');
 
+  updateLivePingChart();
   loadDeviceLogs();
   if (state.logRefreshTimer) clearInterval(state.logRefreshTimer);
   state.logRefreshTimer = setInterval(() => {
@@ -2318,9 +2706,16 @@ function closeLogModal() {
     clearInterval(state.logRefreshTimer);
     state.logRefreshTimer = null;
   }
+  if (state.livePingChart) {
+    try { state.livePingChart.destroy(); } catch (_) {}
+    state.livePingChart = null;
+  }
   state.logMac = null;
   const btn = document.getElementById('btnToggleAutoPing');
-  if (btn) btn.innerHTML = '<i data-feather="activity"></i> Mulai Auto-Ping (3 dtk)';
+  if (btn) {
+    btn.className = 'btn btn-primary btn-sm';
+    btn.innerHTML = '<i data-feather="activity"></i> Mulai Live Ping/SNMP (3 dtk)';
+  }
   document.getElementById('logModal').classList.add('hidden');
 }
 
@@ -2330,12 +2725,12 @@ function toggleAutoPing() {
     clearInterval(state.autoPingTimer);
     state.autoPingTimer = null;
     btn.className = 'btn btn-primary btn-sm';
-    btn.innerHTML = '<i data-feather="activity"></i> Mulai Auto-Ping (3 dtk)';
+    btn.innerHTML = '<i data-feather="activity"></i> Mulai Live Ping/SNMP (3 dtk)';
     if (window.feather) feather.replace();
     return;
   }
   btn.className = 'btn btn-danger-outline btn-sm';
-  btn.innerHTML = '<i data-feather="square"></i> Stop Auto-Ping';
+  btn.innerHTML = '<i data-feather="square"></i> Stop Live Ping/SNMP';
   if (window.feather) feather.replace();
   runSinglePing();
   state.autoPingTimer = setInterval(runSinglePing, 3000);
@@ -2343,23 +2738,66 @@ function toggleAutoPing() {
 
 async function runSinglePing() {
   if (!state.logMac) return;
+  const d = state.devices.find((x) => x.mac_address === state.logMac);
+  const isInfra = d && isNetworkInfraType(d.device_type);
   try {
-    const res = await fetchJSON(`/api/devices/${encodeURIComponent(state.logMac)}/ping`, {
-      method: 'POST',
-    });
-    const ts = new Date(res.timestamp).toLocaleTimeString('id-ID');
-    const line = res.reachable
-      ? `[${ts}] OK  | ${res.ip} | latency=${res.latency_ms !== null ? res.latency_ms.toFixed(1) + ' ms' : '<1 ms'} | TTL=${res.ttl ?? '-'} | ${res.output_line}`
-      : `[${ts}] RTO | ${res.ip} | Request Timed Out / Unreachable`;
+    let reachable = false;
+    let latency = null;
+    let line = '';
+    const now = new Date();
+    const ts = now.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+
+    if (isInfra) {
+      const updated = await fetchJSON(`/api/devices/${encodeURIComponent(state.logMac)}/probe`, { method: 'POST' });
+      const inf = updated.latest_telemetry?.infra_diag;
+      reachable = Boolean(inf?.reachable);
+      latency = inf?.ping_latency_ms ?? null;
+      const modeLbl = (updated.probe_mode || 'ping').toUpperCase().replace('_', '+');
+      line = reachable
+        ? `[${ts}] [UP]   [${modeLbl}] ${updated.static_ip} | latency=${latency != null ? latency.toFixed(1) + ' ms' : '<1 ms'} | ${inf?.detail || 'OK'}`
+        : `[${ts}] [DOWN] [${modeLbl}] ${updated.static_ip} | PUTUS / Request Timed Out (${inf?.detail || 'Unreachable'})`;
+    } else {
+      const res = await fetchJSON(`/api/devices/${encodeURIComponent(state.logMac)}/ping`, { method: 'POST' });
+      reachable = res.reachable;
+      latency = res.latency_ms;
+      line = reachable
+        ? `[${ts}] [UP]   [PING] ${res.ip} | latency=${latency !== null ? latency.toFixed(1) + ' ms' : '<1 ms'} | TTL=${res.ttl ?? '-'}`
+        : `[${ts}] [DOWN] [PING] ${res.ip} | PUTUS / Request Timed Out`;
+    }
+
+    // Track live outage transitions with exact clock time & duration
+    if (state.lastLiveState === true && !reachable) {
+      state.downStartedAt = Date.now();
+      state.liveOutageEvents.unshift({ time: ts, type: 'DOWN', detail: '— Koneksi terputus (timeout).' });
+    } else if (state.lastLiveState === false && reachable) {
+      let durTxt = '';
+      if (state.downStartedAt) {
+        const sec = Math.max(1, Math.round((Date.now() - state.downStartedAt) / 1000));
+        durTxt = sec >= 60 ? ` (durasi putus ${Math.floor(sec / 60)} mnt ${sec % 60} dtk)` : ` (durasi putus ${sec} dtk)`;
+      }
+      state.downStartedAt = null;
+      state.liveOutageEvents.unshift({
+        time: ts,
+        type: 'UP',
+        detail: `— Respon ${latency != null ? latency.toFixed(1) + ' ms' : '<1 ms'}${durTxt}`,
+      });
+    }
+    state.lastLiveState = reachable;
+
+    // Push point into Live Latency Chart
+    state.livePingPoints.push({ x: ts, y: reachable ? Number((latency ?? 1).toFixed(1)) : 0, ok: reachable });
+    if (state.livePingPoints.length > 24) state.livePingPoints.shift();
+    updateLivePingChart();
+
     state.pingLines.unshift(line);
-    if (state.pingLines.length > 30) state.pingLines.pop();
+    if (state.pingLines.length > 40) state.pingLines.pop();
     document.getElementById('pingConsole').textContent = state.pingLines.join('\n');
-    document.getElementById('pingLiveStatus').innerHTML = res.reachable
-      ? `<span class="badge badge-high">PING OK (${res.latency_ms !== null ? res.latency_ms.toFixed(1) + ' ms' : '<1 ms'})</span>`
-      : `<span class="badge badge-emergency">PING TIMEOUT (RTO)</span>`;
+    document.getElementById('pingLiveStatus').innerHTML = reachable
+      ? `<span class="badge badge-high">UP (${latency != null ? latency.toFixed(1) + ' ms' : '<1 ms'})</span>`
+      : `<span class="badge badge-emergency">PUTUS / DOWN</span>`;
     loadDeviceLogs();
   } catch (err) {
-    showToast(`Gagal ping: ${err.message}`, 'error');
+    showToast(`Gagal cek live: ${err.message}`, 'error');
   }
 }
 
@@ -2367,18 +2805,177 @@ async function loadDeviceLogs() {
   if (!state.logMac) return;
   try {
     const logs = await fetchJSON(`/api/devices/${encodeURIComponent(state.logMac)}/logs?limit=60`);
+    renderOutageTimeline(logs);
     const el = document.getElementById('agentLogConsole');
     if (!logs.length) {
-      el.textContent = 'Belum ada catatan aktivitas agent untuk perangkat ini.';
+      el.textContent = 'Belum ada catatan aktivitas untuk perangkat ini.';
       return;
     }
     el.textContent = logs
       .map((l) => {
-        const ts = new Date(l.timestamp).toLocaleTimeString('id-ID');
-        return `[${ts}] [${l.level.padEnd(5, ' ')}] [${l.category.padEnd(8, ' ')}] ${l.message}`;
+        const ts = new Date(l.timestamp).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        return `[${ts}] [${l.level.padEnd(5, ' ')}] [${l.category.padEnd(10, ' ')}] ${l.message}`;
       })
       .join('\n');
   } catch (_) {}
+}
+
+// -------------------- Scan Blok IP & Bulk Adopt (AP / Switch / Router) --------------------
+function openScanModal(defaultType = 'access_point') {
+  state.scannedHosts = [];
+  document.getElementById('scanDeviceType').value = defaultType;
+  const siteSel = document.getElementById('scanSiteSelect');
+  siteSel.innerHTML = siteOptionsHtml(state.sites[0]?.name || '');
+  document.getElementById('scanCidr').value = state.networks[0]?.cidr || '10.10.10.1/24';
+  document.getElementById('scanForceModel').value = '';
+  document.getElementById('scanStatusText').textContent = '';
+  document.getElementById('btnBulkAdopt').classList.add('hidden');
+  document.getElementById('scanResultsContainer').innerHTML =
+    '<p class="text-muted" style="text-align:center;padding:24px;">Masukkan blok IP (misal <code>10.10.10.1/24</code>), pilih Site/Group &amp; Trigger Ping/SNMP, lalu klik <strong>Scan Blok IP Sekarang</strong>.</p>';
+  document.getElementById('scanModal').classList.remove('hidden');
+  if (window.feather) feather.replace();
+}
+
+function closeScanModal() {
+  document.getElementById('scanModal').classList.add('hidden');
+}
+
+async function runNetworkScan() {
+  const cidr = document.getElementById('scanCidr').value.trim();
+  const probeMode = document.getElementById('scanProbeMode').value;
+  const snmpComm = document.getElementById('scanSnmpComm').value.trim() || 'public';
+  const btn = document.getElementById('btnStartScan');
+  const statusEl = document.getElementById('scanStatusText');
+  if (!cidr) return;
+
+  btn.disabled = true;
+  statusEl.textContent = `Memindai blok ${cidr} (Ping + Port + SNMP + ARP)... tunggu ~5 detik...`;
+  document.getElementById('scanResultsContainer').innerHTML =
+    '<p class="text-muted" style="text-align:center;padding:28px;">Sedang memindai seluruh host aktif pada blok IP...</p>';
+
+  try {
+    const res = await fetchJSON('/api/network/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cidr, probe_mode: probeMode, snmp_community: snmpComm }),
+    });
+    state.scannedHosts = res.hosts || [];
+    statusEl.textContent = `Selesai! Ditemukan ${res.found_count} perangkat aktif di ${res.cidr}.`;
+    renderScanResultsTable();
+  } catch (err) {
+    statusEl.textContent = '';
+    document.getElementById('scanResultsContainer').innerHTML =
+      `<p style="color:var(--danger);text-align:center;padding:20px;">Gagal scan: ${esc(err.message)}</p>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderScanResultsTable() {
+  const hosts = state.scannedHosts || [];
+  const btnAdopt = document.getElementById('btnBulkAdopt');
+  if (!hosts.length) {
+    btnAdopt.classList.add('hidden');
+    document.getElementById('scanResultsContainer').innerHTML =
+      '<p class="text-muted" style="text-align:center;padding:24px;">Tidak ada host aktif yang merespons pada blok IP tersebut.</p>';
+    return;
+  }
+
+  btnAdopt.classList.remove('hidden');
+  const rows = hosts
+    .map((h, i) => {
+      const checked = !h.already_registered ? 'checked' : '';
+      const defName = `${h.detected_vendor !== 'Network Device' ? h.detected_vendor : 'Device'}-${h.ip.split('.').pop()}`;
+      return `
+        <tr>
+          <td><input type="checkbox" class="scan-chk" data-idx="${i}" ${checked} /></td>
+          <td class="mono"><strong>${esc(h.ip)}</strong>${h.already_registered ? ' <span class="badge badge-neutral">Terdaftar</span>' : ''}</td>
+          <td class="mono">${esc(h.mac_address)}</td>
+          <td class="mono">${h.latency_ms != null ? `${h.latency_ms.toFixed(1)} ms` : '-'}</td>
+          <td>${(h.open_ports || []).map((p) => `<span class="badge badge-neutral mono">${p}</span>`).join(' ') || '-'}</td>
+          <td><input type="text" class="form-control scan-name" data-idx="${i}" value="${esc(defName)}" style="padding:4px 8px;font-size:12.5px;" /></td>
+          <td><input type="text" class="form-control scan-model" data-idx="${i}" value="${esc(h.detected_model)}" style="padding:4px 8px;font-size:12.5px;" /></td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  document.getElementById('scanResultsContainer').innerHTML = `
+    <div class="table-responsive">
+      <table class="noble-table">
+        <thead>
+          <tr>
+            <th><input type="checkbox" checked onchange="toggleAllScanCheckboxes(this.checked)" /></th>
+            <th>IP Address</th>
+            <th>MAC Address</th>
+            <th>Ping</th>
+            <th>Port Aktif</th>
+            <th>Nama Perangkat (Bisa Rename)</th>
+            <th>Model Terdeteksi (Bisa Edit)</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+  `;
+}
+
+function toggleAllScanCheckboxes(checked) {
+  document.querySelectorAll('.scan-chk').forEach((c) => { c.checked = checked; });
+}
+
+async function submitBulkAdopt() {
+  const site = document.getElementById('scanSiteSelect').value;
+  if (!site) {
+    showToast('Pilih Target Site / Group terlebih dahulu!', 'error');
+    return;
+  }
+  const items = [];
+  document.querySelectorAll('.scan-chk:checked').forEach((chk) => {
+    const idx = parseInt(chk.dataset.idx, 10);
+    const host = state.scannedHosts[idx];
+    if (!host) return;
+    const nameEl = document.querySelector(`.scan-name[data-idx="${idx}"]`);
+    const modelEl = document.querySelector(`.scan-model[data-idx="${idx}"]`);
+    items.push({
+      ip: host.ip,
+      mac_address: host.mac_address,
+      name: nameEl?.value?.trim() || host.ip,
+      model: modelEl?.value?.trim() || host.detected_model,
+      location: document.getElementById('scanDefaultLoc').value.trim() || '-',
+    });
+  });
+
+  if (!items.length) {
+    showToast('Centang minimal 1 perangkat untuk di-Adopt.', 'error');
+    return;
+  }
+
+  const payload = {
+    device_type: document.getElementById('scanDeviceType').value,
+    department: site,
+    network_block: document.getElementById('scanCidr').value.trim(),
+    probe_mode: document.getElementById('scanProbeMode').value,
+    snmp_community: document.getElementById('scanSnmpComm').value.trim() || 'public',
+    force_model: document.getElementById('scanForceModel').value.trim(),
+    default_location: document.getElementById('scanDefaultLoc').value.trim() || '-',
+    items,
+  };
+
+  try {
+    const res = await fetchJSON('/api/devices/bulk-adopt', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    closeScanModal();
+    showToast(`${res.adopted_count} perangkat berhasil di-Adopt massal ke Site "${site}"!`, 'success');
+    await refreshAll(true, true);
+    if (payload.device_type === 'access_point') navigate('access_points');
+    else navigate('network_devices');
+  } catch (err) {
+    showToast(`Gagal Adopt Massal: ${err.message}`, 'error');
+  }
 }
 
 async function submitAdoptDevice(e) {
@@ -2566,6 +3163,7 @@ async function submitEditDevice(e) {
     network_block: document.getElementById('editSubnet').value,
     probe_mode: document.getElementById('editProbeMode')?.value || 'ping',
     snmp_community: document.getElementById('editSnmpComm')?.value || 'public',
+    device_model: document.getElementById('editDeviceModel')?.value?.trim() || '',
     notes: document.getElementById('editNotes').value,
   };
   try {

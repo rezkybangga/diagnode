@@ -14,9 +14,10 @@ use axum::{
 };
 use db::Database;
 use diagnode_shared::{
-    AdoptDeviceRequest, CreateNetworkConfigRequest, CreateSiteGroupRequest, CreateUserRequest,
-    DeviceRecord, DownMuteNoteRequest, LoginRequest, PingResult, RegisterDeviceRequest,
-    TelemetryPayload, UpdateDeviceRequest, UpdateUserRequest, UserInfo, UserRole,
+    AdoptDeviceRequest, BulkAdoptRequest, CreateNetworkConfigRequest, CreateSiteGroupRequest,
+    CreateUserRequest, DeviceRecord, DownMuteNoteRequest, LoginRequest, PingResult,
+    RegisterDeviceRequest, ScanNetworkRequest, ScannedHost, TelemetryPayload, UpdateDeviceRequest,
+    UpdateUserRequest, UserInfo, UserRole,
 };
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
@@ -209,6 +210,9 @@ async fn main() {
         .route("/auth/me", get(api_me))
         .route("/stats", get(api_stats))
         .route("/devices", get(api_list_devices).post(api_register_device))
+        .route("/devices/bulk-adopt", post(api_bulk_adopt_devices))
+        .route("/logs", get(api_global_logs))
+        .route("/network/scan", post(api_scan_network))
         .route(
             "/devices/:mac",
             get(api_get_device)
@@ -652,6 +656,262 @@ async fn api_device_history(
     }
 }
 
+async fn api_global_logs(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Query(q): Query<HistoryQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    match state.db.list_global_logs(limit) {
+        Ok(logs) => Json(logs).into_response(),
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn api_bulk_adopt_devices(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Json(req): Json<BulkAdoptRequest>,
+) -> Response {
+    match state.db.bulk_adopt_devices(&req) {
+        Ok(adopted) => {
+            // Trigger immediate probe for each adopted infra device in background
+            for dev in adopted.clone() {
+                let db_c = state.db.clone();
+                let tx_c = state.events_tx.clone();
+                tokio::spawn(async move {
+                    if dev.device_type.is_network_infra() {
+                        let _ = probe_single_infra_device(&db_c, &tx_c, &dev).await;
+                    }
+                });
+            }
+            let _ = state.events_tx.send(
+                serde_json::json!({ "type": "bulk_adopted", "count": adopted.len() }).to_string(),
+            );
+            Json(serde_json::json!({
+                "adopted_count": adopted.len(),
+                "devices": adopted
+            }))
+            .into_response()
+        }
+        Err(msg) => err_response(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_scan_network(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Json(req): Json<ScanNetworkRequest>,
+) -> Response {
+    let Ok(parsed) = req.cidr.trim().parse::<ipnet::Ipv4Net>() else {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "Format blok IP CIDR tidak valid (contoh: 10.10.10.0/24 atau 10.10.10.1/24)",
+        );
+    };
+    let net = parsed.trunc();
+    if net.prefix_len() < 23 {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "Blok subnet terlalu besar. Gunakan maksimal /23 atau /24 (maks 254–510 host).",
+        );
+    }
+
+    let existing_devices = state.db.list_devices().unwrap_or_default();
+    let existing_ips: std::collections::HashSet<String> = existing_devices
+        .iter()
+        .map(|d| d.static_ip.clone())
+        .collect();
+    let existing_macs: std::collections::HashSet<String> = existing_devices
+        .iter()
+        .map(|d| d.mac_address.clone())
+        .collect();
+
+    let mode = req.probe_mode.to_ascii_lowercase();
+    let community = if req.snmp_community.trim().is_empty() {
+        "public".to_string()
+    } else {
+        req.snmp_community.trim().to_string()
+    };
+
+    let hosts: Vec<std::net::Ipv4Addr> = net.hosts().take(254).collect();
+    let sem = Arc::new(tokio::sync::Semaphore::new(48));
+    let mut handles = Vec::with_capacity(hosts.len());
+
+    for ipv4 in hosts {
+        let sem_c = sem.clone();
+        let mode_c = mode.clone();
+        let comm_c = community.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire_owned().await.ok()?;
+            let ip_str = ipv4.to_string();
+            let ip_addr = std::net::IpAddr::V4(ipv4);
+            tokio::task::spawn_blocking(move || {
+                let p = run_single_icmp_ping(&ip_str);
+                let mut open_ports = Vec::new();
+                let mut snmp_descr = String::new();
+                let mut snmp_ok = false;
+
+                if p.reachable || mode_c == "snmp" || mode_c == "ping_snmp" {
+                    if mode_c == "snmp" || mode_c == "ping_snmp" || p.reachable {
+                        let (ok, _ms, descr) = run_snmp_v2c_probe_with_descr(ip_addr, &comm_c);
+                        snmp_ok = ok;
+                        snmp_descr = descr;
+                    }
+                    if p.reachable || snmp_ok {
+                        for port in [22u16, 80, 443, 8291, 8080, 8443] {
+                            let addr = std::net::SocketAddr::new(ip_addr, port);
+                            if std::net::TcpStream::connect_timeout(
+                                &addr,
+                                Duration::from_millis(250),
+                            )
+                            .is_ok()
+                            {
+                                open_ports.push(port);
+                            }
+                        }
+                    }
+                }
+
+                if p.reachable || snmp_ok || !open_ports.is_empty() {
+                    Some((ipv4, p.latency_ms, open_ports, snmp_descr))
+                } else {
+                    None
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+        }));
+    }
+
+    let mut found_raw = Vec::new();
+    for h in handles {
+        if let Ok(Some(item)) = h.await {
+            found_raw.push(item);
+        }
+    }
+
+    // Read local ARP table once after pinging so MAC addresses are populated
+    let arp_map = tokio::task::spawn_blocking(read_arp_table)
+        .await
+        .unwrap_or_default();
+
+    let mut scanned = Vec::new();
+    for (ipv4, latency_ms, open_ports, snmp_descr) in found_raw {
+        let ip_str = ipv4.to_string();
+        let octs = ipv4.octets();
+        let mac = arp_map.get(&ip_str).cloned().unwrap_or_else(|| {
+            format!(
+                "02:DA:{:02X}:{:02X}:{:02X}:{:02X}",
+                octs[0], octs[1], octs[2], octs[3]
+            )
+        });
+        let (vendor, model) = detect_vendor_model(&mac, &open_ports, &snmp_descr);
+        let already = existing_ips.contains(&ip_str) || existing_macs.contains(&mac);
+        scanned.push(ScannedHost {
+            ip: ip_str,
+            mac_address: mac,
+            latency_ms,
+            open_ports,
+            snmp_sys_descr: snmp_descr,
+            detected_vendor: vendor,
+            detected_model: model,
+            already_registered: already,
+        });
+    }
+
+    scanned.sort_by(|a, b| {
+        let pa = a.ip.parse::<std::net::Ipv4Addr>().ok();
+        let pb = b.ip.parse::<std::net::Ipv4Addr>().ok();
+        pa.cmp(&pb)
+    });
+
+    Json(serde_json::json!({
+        "cidr": net.to_string(),
+        "found_count": scanned.len(),
+        "hosts": scanned
+    }))
+    .into_response()
+}
+
+fn read_arp_table() -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    // Linux: /proc/net/arp
+    if let Ok(content) = std::fs::read_to_string("/proc/net/arp") {
+        for line in content.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 4 {
+                let ip = cols[0].trim();
+                let mac = diagnode_shared::normalize_mac(cols[3]);
+                if mac.len() == 17 && mac != "00:00:00:00:00:00" {
+                    map.insert(ip.to_string(), mac);
+                }
+            }
+        }
+    }
+    // Windows fallback: arp -a
+    #[cfg(target_os = "windows")]
+    if map.is_empty() {
+        if let Ok(out) = std::process::Command::new("arp").arg("-a").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 2 && cols[0].parse::<std::net::Ipv4Addr>().is_ok() {
+                    let mac = diagnode_shared::normalize_mac(cols[1]);
+                    if mac.len() == 17 && mac != "FF:FF:FF:FF:FF:FF" && mac != "00:00:00:00:00:00" {
+                        map.insert(cols[0].to_string(), mac);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn detect_vendor_model(mac: &str, open_ports: &[u16], snmp_descr: &str) -> (String, String) {
+    let d_low = snmp_descr.to_lowercase();
+    if !snmp_descr.is_empty() {
+        if d_low.contains("ubnt") || d_low.contains("unifi") || d_low.contains("uap") || d_low.contains("u6") {
+            return ("Ubiquiti UniFi".to_string(), snmp_descr.chars().take(48).collect());
+        }
+        if d_low.contains("mikrotik") || d_low.contains("routeros") {
+            return ("MikroTik".to_string(), snmp_descr.chars().take(48).collect());
+        }
+        if d_low.contains("linksys") {
+            return ("Linksys".to_string(), snmp_descr.chars().take(48).collect());
+        }
+        if d_low.contains("cisco") {
+            return ("Cisco".to_string(), snmp_descr.chars().take(48).collect());
+        }
+        if d_low.contains("tp-link") || d_low.contains("omada") {
+            return ("TP-Link".to_string(), snmp_descr.chars().take(48).collect());
+        }
+        if d_low.contains("ruijie") || d_low.contains("reyee") {
+            return ("Ruijie".to_string(), snmp_descr.chars().take(48).collect());
+        }
+        return ("SNMP Device".to_string(), snmp_descr.chars().take(48).collect());
+    }
+
+    let oui = mac.get(0..8).unwrap_or("");
+    if matches!(oui, "FC:EC:DA" | "78:8A:20" | "F0:9F:C2" | "68:D7:9A" | "D0:21:F9" | "74:AC:B9" | "24:5A:4C" | "E0:63:DA" | "B4:FB:E4") {
+        return ("Ubiquiti UniFi".to_string(), "UniFi Access Point".to_string());
+    }
+    if open_ports.contains(&8291) || matches!(oui, "48:8F:5A" | "D4:CA:6D" | "CC:2D:E0" | "74:4D:28" | "E4:8D:8C" | "6C:3B:6B" | "B8:69:F4") {
+        return ("MikroTik".to_string(), "MikroTik RouterOS".to_string());
+    }
+    if matches!(oui, "D8:EC:5E" | "C0:56:27" | "58:EF:68") {
+        return ("Linksys".to_string(), "Linksys Managed Switch".to_string());
+    }
+    if matches!(oui, "50:C7:BF" | "C0:25:E9" | "B0:BE:76" | "98:DA:C4") {
+        return ("TP-Link".to_string(), "TP-Link Network Device".to_string());
+    }
+    if open_ports.contains(&8443) {
+        return ("Ubiquiti UniFi".to_string(), "UniFi Device".to_string());
+    }
+    ("Network Device".to_string(), "Auto-Detected Host".to_string())
+}
+
 async fn api_device_logs(
     State(state): State<AppState>,
     _auth: AuthUser,
@@ -968,10 +1228,10 @@ async fn probe_single_infra_device(
             }
         };
 
-        let (s_ok, s_ms) = if do_snmp {
-            run_snmp_v2c_probe(valid_ip, &comm_c)
+        let (s_ok, s_ms, _s_descr) = if do_snmp {
+            run_snmp_v2c_probe_with_descr(valid_ip, &comm_c)
         } else {
-            (false, None)
+            (false, None, String::new())
         };
 
         let candidate_ports: [u16; 6] = [22, 80, 443, 8291, 8080, 8443];
@@ -1004,6 +1264,7 @@ async fn probe_single_infra_device(
         &device.device_type,
         &device.operator_name,
         &device.notes,
+        &device.device_model,
         reachable,
         latency_ms,
         open_ports,
@@ -1042,16 +1303,15 @@ async fn probe_single_infra_device(
     Ok(updated)
 }
 
-/// Pure-Rust SNMPv2c UDP/161 GetRequest for sysDescr (1.3.6.1.2.1.1.1.0)
-fn run_snmp_v2c_probe(ip: std::net::IpAddr, community: &str) -> (bool, Option<f32>) {
+/// Pure-Rust SNMPv2c UDP/161 GetRequest for sysDescr (1.3.6.1.2.1.1.1.0), returning (ok, ms, sysDescr)
+fn run_snmp_v2c_probe_with_descr(ip: std::net::IpAddr, community: &str) -> (bool, Option<f32>, String) {
     let bind_addr = if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
     let Ok(sock) = std::net::UdpSocket::bind(bind_addr) else {
-        return (false, None);
+        return (false, None, String::new());
     };
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(900)));
-    let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(850)));
+    let _ = sock.set_write_timeout(Some(Duration::from_millis(450)));
 
-    // Build minimal ASN.1 BER SNMPv2c GetRequest for OID 1.3.6.1.2.1.1.1.0 (sysDescr.0)
     let comm = community.as_bytes();
     let oid_val: [u8; 10] = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00];
     let varbind_inner: Vec<u8> = [oid_val.as_slice(), &[0x05, 0x00]].concat();
@@ -1061,16 +1321,16 @@ fn run_snmp_v2c_probe(ip: std::net::IpAddr, community: &str) -> (bool, Option<f3
     varbind_list.extend_from_slice(&varbind);
 
     let mut pdu_body = vec![
-        0x02, 0x02, 0x12, 0x34, // request-id
-        0x02, 0x01, 0x00,       // error-status = 0
-        0x02, 0x01, 0x00,       // error-index = 0
+        0x02, 0x02, 0x12, 0x34,
+        0x02, 0x01, 0x00,
+        0x02, 0x01, 0x00,
     ];
     pdu_body.extend_from_slice(&varbind_list);
-    let mut pdu = vec![0xa0, pdu_body.len() as u8]; // GetRequest-PDU
+    let mut pdu = vec![0xa0, pdu_body.len() as u8];
     pdu.extend_from_slice(&pdu_body);
 
-    let mut msg_body = vec![0x02, 0x01, 0x01]; // version = 1 (SNMPv2c)
-    msg_body.push(0x04); // OCTET STRING community
+    let mut msg_body = vec![0x02, 0x01, 0x01];
+    msg_body.push(0x04);
     msg_body.push(comm.len().min(64) as u8);
     msg_body.extend_from_slice(&comm[..comm.len().min(64)]);
     msg_body.extend_from_slice(&pdu);
@@ -1081,15 +1341,40 @@ fn run_snmp_v2c_probe(ip: std::net::IpAddr, community: &str) -> (bool, Option<f3
     let start = std::time::Instant::now();
     let target = std::net::SocketAddr::new(ip, 161);
     if sock.send_to(&packet, target).is_err() {
-        return (false, None);
+        return (false, None, String::new());
     }
     let mut buf = [0u8; 1500];
     match sock.recv_from(&mut buf) {
         Ok((n, _)) if n > 10 && buf[0] == 0x30 => {
             let ms = (start.elapsed().as_secs_f32() * 1000.0 * 10.0).round() / 10.0;
-            (true, Some(ms))
+            // Extract printable sysDescr string after the OID bytes if present
+            let slice = &buf[..n];
+            let descr = if let Some(pos) = slice.windows(oid_val.len()).position(|w| w == oid_val) {
+                let rest = &slice[pos + oid_val.len()..];
+                if rest.len() >= 2 && rest[0] == 0x04 {
+                    let (len, hdr) = if rest[1] & 0x80 == 0 {
+                        (rest[1] as usize, 2usize)
+                    } else if rest[1] == 0x81 && rest.len() >= 3 {
+                        (rest[2] as usize, 3usize)
+                    } else {
+                        (0, 2)
+                    };
+                    let end = (hdr + len).min(rest.len());
+                    String::from_utf8_lossy(&rest[hdr..end])
+                        .chars()
+                        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                        .collect::<String>()
+                        .trim()
+                        .to_string()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            (true, Some(ms), descr)
         }
-        _ => (false, None),
+        _ => (false, None, String::new()),
     }
 }
 

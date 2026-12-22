@@ -74,6 +74,7 @@ pub fn seed_demo_data(db: &Database) {
                 notes: "Workstation Utama CAD & Simulasi".to_string(),
                 probe_mode: "ping".to_string(),
                 snmp_community: "public".to_string(),
+                device_model: String::new(),
             },
             "high_pc",
         ),
@@ -89,6 +90,7 @@ pub fn seed_demo_data(db: &Database) {
                 notes: "Laptop Dinas Dosen (LAN Dock MikroTik)".to_string(),
                 probe_mode: "ping".to_string(),
                 snmp_community: "public".to_string(),
+                device_model: String::new(),
             },
             "high_laptop",
         ),
@@ -104,6 +106,7 @@ pub fn seed_demo_data(db: &Database) {
                 notes: "PC Pelayanan Mahasiswa".to_string(),
                 probe_mode: "ping".to_string(),
                 snmp_community: "public".to_string(),
+                device_model: String::new(),
             },
             "medium_pc",
         ),
@@ -119,6 +122,7 @@ pub fn seed_demo_data(db: &Database) {
                 notes: "Laptop operasional audit mutu".to_string(),
                 probe_mode: "ping".to_string(),
                 snmp_community: "public".to_string(),
+                device_model: String::new(),
             },
             "medium_laptop",
         ),
@@ -134,6 +138,7 @@ pub fn seed_demo_data(db: &Database) {
                 notes: "PC Rendering Video — suhu sering tinggi".to_string(),
                 probe_mode: "ping".to_string(),
                 snmp_community: "public".to_string(),
+                device_model: String::new(),
             },
             "low_pc",
         ),
@@ -149,6 +154,7 @@ pub fn seed_demo_data(db: &Database) {
                 notes: "PC lama, sering restart mendadak".to_string(),
                 probe_mode: "ping".to_string(),
                 snmp_community: "public".to_string(),
+                device_model: String::new(),
             },
             "emergency_pc",
         ),
@@ -199,7 +205,7 @@ pub fn build_simulated_telemetry(
                 DeviceType::SwitchManage => vec![22, 80, 443],
                 _ => vec![22, 80, 443],
             };
-            build_infra_telemetry(mac, ip, subnet, device_type, "", "", true, Some(2.4), ports)
+            build_infra_telemetry(mac, ip, subnet, device_type, "", "", "", true, Some(2.4), ports)
         }
         DeviceType::Laptop => build_profile_payload(mac, ip, subnet, "high_laptop", Utc::now(), 0.0),
         DeviceType::Pc => build_profile_payload(mac, ip, subnet, "high_pc", Utc::now(), 0.0),
@@ -213,27 +219,32 @@ pub fn build_infra_telemetry(
     device_type: &DeviceType,
     operator_name: &str,
     notes: &str,
+    custom_model: &str,
     reachable: bool,
     latency_ms: Option<f32>,
     open_ports: Vec<u16>,
 ) -> TelemetryPayload {
     let ts = Utc::now();
-    let lower_notes = format!("{} {}", operator_name, notes).to_lowercase();
+    let lower_notes = format!("{} {} {}", operator_name, notes, custom_model).to_lowercase();
     let has_winbox = open_ports.contains(&8291);
 
-    let (vendor, model, firmware, uplink_mbps, total_ports, active_clients, poe_w, wifi_ch, base_temp) =
+    let (vendor, default_model, firmware, uplink_mbps, total_ports, active_clients, poe_w, wifi_ch, base_temp) =
         match device_type {
             DeviceType::AccessPoint => {
                 if lower_notes.contains("tp-link") || lower_notes.contains("omada") || lower_notes.contains("eap") {
                     ("TP-Link Omada", "EAP650 AX3000", "v1.0.12", 1000u64, 0u32, 18u32, 9.4f32, "Ch 44 (5 GHz) / Ch 1 (2.4 GHz)", 49.0f32)
                 } else if lower_notes.contains("ruijie") || lower_notes.contains("reyee") {
                     ("Ruijie Reyee", "RG-RAP2260(G)", "ReyeeOS 1.242", 1000, 0, 22, 10.2, "Ch 36 (5 GHz) / Ch 6 (2.4 GHz)", 48.0)
+                } else if lower_notes.contains("uap-ac-pro") {
+                    ("Ubiquiti UniFi", "UAP-AC-Pro", "6.6.77", 1000, 0, 24, 8.5, "Ch 36 (5 GHz) / Ch 11 (2.4 GHz)", 46.0)
                 } else {
                     ("Ubiquiti UniFi", "UniFi U6-Pro", "6.6.77.15402", 1000, 0, 26, 8.8, "Ch 36 (5 GHz) / Ch 11 (2.4 GHz)", 46.0)
                 }
             }
             DeviceType::SwitchManage => {
-                if lower_notes.contains("cisco") {
+                if lower_notes.contains("linksys") {
+                    ("Linksys", "LGS310MPC Managed Switch", "2.1.0.1", 1000, 10, 8, 28.0, "", 43.0)
+                } else if lower_notes.contains("cisco") {
                     ("Cisco", "Catalyst 2960-X 24G", "IOS 15.2(7)E", 1000, 24, 19, 42.0, "", 44.0)
                 } else if lower_notes.contains("tp-link") {
                     ("TP-Link JetStream", "TL-SG3428MP", "3.0.5", 1000, 28, 20, 68.5, "", 45.0)
@@ -250,6 +261,11 @@ pub fn build_infra_telemetry(
             }
             _ => ("Generic", "Network Device", "-", 1000, 0, 0, 0.0, "", 45.0),
         };
+    let model = if !custom_model.trim().is_empty() {
+        custom_model.trim()
+    } else {
+        default_model
+    };
 
     let lat = latency_ms.unwrap_or(if reachable { 2.0 } else { 999.0 });
     let net_score: u8 = if !reachable {

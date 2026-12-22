@@ -123,6 +123,8 @@ pub struct RegisterDeviceRequest {
     pub probe_mode: String, // "ping", "snmp", "ping_snmp"
     #[serde(default = "default_snmp_community")]
     pub snmp_community: String,
+    #[serde(default)]
+    pub device_model: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +138,7 @@ pub struct UpdateDeviceRequest {
     pub notes: Option<String>,
     pub probe_mode: Option<String>,
     pub snmp_community: Option<String>,
+    pub device_model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -492,6 +495,8 @@ pub struct DeviceRecord {
     #[serde(default = "default_snmp_community")]
     pub snmp_community: String,
     #[serde(default)]
+    pub device_model: String,
+    #[serde(default)]
     pub down_mute_note: String,
     #[serde(default = "default_true")]
     pub adopted: bool,
@@ -522,6 +527,68 @@ pub struct DeviceLogEntry {
     pub level: String,    // "INFO", "WARN", "ERROR"
     pub category: String, // "AGENT", "PING", "HARDWARE", "SOFTWARE", "NETWORK"
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalLogEntry {
+    pub id: i64,
+    pub device_mac: String,
+    pub device_name: String,
+    pub device_ip: String,
+    pub device_type: DeviceType,
+    pub department: String,
+    pub timestamp: DateTime<Utc>,
+    pub level: String,
+    pub category: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanNetworkRequest {
+    pub cidr: String,
+    #[serde(default = "default_probe_mode")]
+    pub probe_mode: String,
+    #[serde(default = "default_snmp_community")]
+    pub snmp_community: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScannedHost {
+    pub ip: String,
+    pub mac_address: String,
+    pub latency_ms: Option<f32>,
+    pub open_ports: Vec<u16>,
+    pub snmp_sys_descr: String,
+    pub detected_vendor: String,
+    pub detected_model: String,
+    pub already_registered: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkAdoptItem {
+    pub ip: String,
+    pub mac_address: String,
+    pub name: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub location: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BulkAdoptRequest {
+    pub device_type: DeviceType,
+    pub department: String, // Site / Group
+    pub network_block: String,
+    #[serde(default = "default_probe_mode")]
+    pub probe_mode: String,
+    #[serde(default = "default_snmp_community")]
+    pub snmp_community: String,
+    #[serde(default)]
+    pub force_model: String,
+    #[serde(default)]
+    pub default_location: String,
+    pub items: Vec<BulkAdoptItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
