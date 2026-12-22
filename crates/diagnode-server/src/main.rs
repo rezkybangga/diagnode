@@ -177,6 +177,7 @@ async fn main() {
         .route("/devices/:mac/logs", get(api_device_logs))
         .route("/devices/:mac/ping", post(api_device_ping))
         .route("/devices/:mac/adopt", post(api_adopt_device))
+        .route("/devices/:mac/forget", post(api_forget_device))
         .route("/devices/:mac/simulate", post(api_simulate_device))
         .route("/sites", get(api_list_sites).post(api_add_site))
         .route("/sites/:id", delete(api_delete_site))
@@ -776,6 +777,23 @@ async fn api_adopt_device(
             Json(device).into_response()
         }
         Err(msg) => err_response(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_forget_device(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Path(mac): Path<String>,
+) -> Response {
+    match state.db.forget_device(&mac) {
+        Ok(0) => err_response(StatusCode::NOT_FOUND, "Perangkat tidak ditemukan"),
+        Ok(_) => {
+            let _ = state.events_tx.send(
+                serde_json::json!({ "type": "device_forgotten", "mac": mac }).to_string(),
+            );
+            Json(serde_json::json!({ "forgotten": true, "mac": mac })).into_response()
+        }
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
 

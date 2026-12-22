@@ -706,6 +706,9 @@ function renderDeviceTableHtml(list) {
               <button class="btn btn-light btn-sm" onclick="openLogModal('${esc(d.mac_address)}')" title="Lihat Ping Real-time &amp; Log Aktivitas Agent">
                 Log
               </button>
+              <button class="btn btn-danger-outline btn-sm" onclick="forgetDevice('${esc(d.mac_address)}', '${esc(d.operator_name)}')" title="Forget / Unbind perangkat agar tidak lagi dimonitor">
+                Forget
+              </button>
             </div>
           </td>
         </tr>
@@ -2050,6 +2053,23 @@ async function triggerSimulate(mac) {
     await fetchJSON(`/api/devices/${encodeURIComponent(mac)}/simulate`, { method: 'POST' });
     showToast('Diagnostik real-time berhasil dikirim ke server', 'success');
     await refreshAll(true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function forgetDevice(mac, operatorName) {
+  if (
+    !confirm(
+      `Forget (unbind / lepas) perangkat "${operatorName}" (${mac})?\n\nPerangkat akan dihapus dari daftar monitoring dan tidak lagi dimonitor oleh server.`
+    )
+  ) {
+    return;
+  }
+  try {
+    await fetchJSON(`/api/devices/${encodeURIComponent(mac)}/forget`, { method: 'POST' });
+    showToast(`Perangkat ${mac} berhasil di-Forget (unbind) dari monitoring.`, 'success');
+    await refreshAll(true, true);
   } catch (err) {
     showToast(err.message, 'error');
   }

@@ -110,6 +110,11 @@ impl Database {
                 expires_at TEXT NOT NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS forgotten_devices (
+                mac_address TEXT PRIMARY KEY,
+                forgotten_at TEXT NOT NULL
+            );
             ",
         )?;
 
@@ -238,6 +243,10 @@ impl Database {
         let now = Utc::now();
 
         let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "DELETE FROM forgotten_devices WHERE mac_address = ?1",
+            params![mac],
+        );
         conn.execute(
             "INSERT INTO devices (
                 id, mac_address, static_ip, operator_name, department, location,
@@ -347,6 +356,33 @@ impl Database {
         conn.execute("DELETE FROM devices WHERE mac_address = ?1", params![mac])
     }
 
+    /// Forget (unbind) a device: remove from monitoring list and ignore future heartbeats from its MAC
+    /// until explicitly re-registered.
+    pub fn forget_device(&self, mac_raw: &str) -> rusqlite::Result<usize> {
+        let mac = normalize_mac(mac_raw);
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let deleted = conn.execute("DELETE FROM devices WHERE mac_address = ?1", params![mac])?;
+        if deleted > 0 {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO forgotten_devices (mac_address, forgotten_at) VALUES (?1, ?2)",
+                params![mac, now],
+            );
+        }
+        Ok(deleted)
+    }
+
+    pub fn is_forgotten(&self, mac_raw: &str) -> bool {
+        let mac = normalize_mac(mac_raw);
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT 1 FROM forgotten_devices WHERE mac_address = ?1",
+            params![mac],
+            |_| Ok(true),
+        )
+        .unwrap_or(false)
+    }
+
     pub fn adopt_device(
         &self,
         mac_raw: &str,
@@ -406,6 +442,12 @@ impl Database {
         let mac = normalize_mac(&payload.mac_address);
         if mac.len() != 17 {
             return Err("MAC Address agent tidak valid".to_string());
+        }
+        if self.is_forgotten(&mac) {
+            return Err(format!(
+                "Perangkat {} telah di-Forget (unbind) dari server dan tidak lagi dimonitor.",
+                mac
+            ));
         }
         payload.mac_address = mac.clone();
 
