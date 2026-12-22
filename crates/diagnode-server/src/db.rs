@@ -118,9 +118,21 @@ impl Database {
             ",
         )?;
 
-        // Safe migration for existing SQLite databases created before `adopted` column existed
+        // Safe migrations for existing SQLite databases
         let _ = conn.execute(
             "ALTER TABLE devices ADD COLUMN adopted INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN probe_mode TEXT NOT NULL DEFAULT 'ping'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN snmp_community TEXT NOT NULL DEFAULT 'public'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN down_mute_note TEXT NOT NULL DEFAULT ''",
             [],
         );
 
@@ -247,11 +259,21 @@ impl Database {
             "DELETE FROM forgotten_devices WHERE mac_address = ?1",
             params![mac],
         );
+        let probe_mode = if req.probe_mode.trim().is_empty() {
+            "ping"
+        } else {
+            req.probe_mode.trim()
+        };
+        let snmp_comm = if req.snmp_community.trim().is_empty() {
+            "public"
+        } else {
+            req.snmp_community.trim()
+        };
         conn.execute(
             "INSERT INTO devices (
                 id, mac_address, static_ip, operator_name, department, location,
-                device_type, network_block, notes, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                device_type, network_block, notes, probe_mode, snmp_community, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 id,
                 mac,
@@ -262,6 +284,8 @@ impl Database {
                 req.device_type.as_str(),
                 req.network_block.trim(),
                 req.notes.trim(),
+                probe_mode,
+                snmp_comm,
                 now.to_rfc3339()
             ],
         )
@@ -319,6 +343,18 @@ impl Database {
             .as_deref()
             .map(str::trim)
             .unwrap_or(&existing.notes);
+        let probe_mode = req
+            .probe_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.probe_mode);
+        let snmp_community = req
+            .snmp_community
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.snmp_community);
 
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -329,8 +365,10 @@ impl Database {
                 location = ?4,
                 device_type = ?5,
                 network_block = ?6,
-                notes = ?7
-             WHERE mac_address = ?8",
+                notes = ?7,
+                probe_mode = ?8,
+                snmp_community = ?9
+             WHERE mac_address = ?10",
             params![
                 static_ip,
                 operator_name,
@@ -339,6 +377,8 @@ impl Database {
                 device_type,
                 network_block,
                 notes,
+                probe_mode,
+                snmp_community,
                 mac
             ],
         )
@@ -358,6 +398,32 @@ impl Database {
 
     /// Forget (unbind) a device: remove from monitoring list and ignore future heartbeats from its MAC
     /// until explicitly re-registered.
+    pub fn set_down_mute_note(&self, mac_raw: &str, note: &str) -> Result<DeviceRecord, String> {
+        let mac = normalize_mac(mac_raw);
+        let trimmed = note.trim();
+        {
+            let conn = self.conn.lock().unwrap();
+            let updated = conn
+                .execute(
+                    "UPDATE devices SET down_mute_note = ?1 WHERE mac_address = ?2",
+                    params![trimmed, mac],
+                )
+                .map_err(|e| e.to_string())?;
+            if updated == 0 {
+                return Err("Perangkat tidak ditemukan".to_string());
+            }
+        }
+        let _ = self.append_device_log(
+            &mac,
+            "INFO",
+            "AGENT",
+            &format!("Notifikasi DOWN dihentikan dengan catatan: {}", trimmed),
+        );
+        self.get_device_by_mac(&mac)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Perangkat tidak ditemukan".to_string())
+    }
+
     pub fn forget_device(&self, mac_raw: &str) -> rusqlite::Result<usize> {
         let mac = normalize_mac(mac_raw);
         let now = Utc::now().to_rfc3339();
@@ -495,17 +561,37 @@ impl Database {
             .map(|g| g.temperature_c)
             .fold(0.0_f32, f32::max);
 
+        let is_up_now = payload
+            .infra_diag
+            .as_ref()
+            .map(|i| i.reachable)
+            .unwrap_or(true);
+
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE devices SET
-                last_reported_ip = ?1,
-                last_seen = ?2,
-                latest_telemetry_json = ?3,
-                latest_health_json = ?4
-             WHERE mac_address = ?5",
-            params![payload.reported_ip, ts, telemetry_json, health_json, mac],
-        )
-        .map_err(|e| format!("Gagal menyimpan telemetry: {e}"))?;
+        if is_up_now {
+            conn.execute(
+                "UPDATE devices SET
+                    last_reported_ip = ?1,
+                    last_seen = ?2,
+                    latest_telemetry_json = ?3,
+                    latest_health_json = ?4,
+                    down_mute_note = ''
+                 WHERE mac_address = ?5",
+                params![payload.reported_ip, ts, telemetry_json, health_json, mac],
+            )
+            .map_err(|e| format!("Gagal menyimpan telemetry: {e}"))?;
+        } else {
+            conn.execute(
+                "UPDATE devices SET
+                    last_reported_ip = ?1,
+                    last_seen = ?2,
+                    latest_telemetry_json = ?3,
+                    latest_health_json = ?4
+                 WHERE mac_address = ?5",
+                params![payload.reported_ip, ts, telemetry_json, health_json, mac],
+            )
+            .map_err(|e| format!("Gagal menyimpan telemetry: {e}"))?;
+        }
 
         conn.execute(
             "INSERT INTO telemetry_history (
@@ -668,7 +754,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, mac_address, static_ip, last_reported_ip, operator_name, department,
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
-                    latest_telemetry_json, latest_health_json
+                    latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note
              FROM devices WHERE mac_address = ?1",
         )?;
         stmt.query_row(params![mac], |row| Self::map_device_row(row, &networks))
@@ -681,7 +767,7 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, mac_address, static_ip, last_reported_ip, operator_name, department,
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
-                    latest_telemetry_json, latest_health_json
+                    latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note
              FROM devices ORDER BY adopted ASC, department ASC, operator_name ASC",
         )?;
         let rows = stmt.query_map([], |row| Self::map_device_row(row, &networks))?;
@@ -784,6 +870,8 @@ impl Database {
                 0.0
             },
             ip_mismatch_count,
+            server_cpu_pct: 0.0,
+            server_ram_pct: 0.0,
         })
     }
 
@@ -845,6 +933,9 @@ impl Database {
         let created_at_str: String = row.get(12)?;
         let telemetry_json: Option<String> = row.get(13)?;
         let health_json: Option<String> = row.get(14)?;
+        let probe_mode: String = row.get::<_, Option<String>>(15)?.unwrap_or_else(|| "ping".to_string());
+        let snmp_community: String = row.get::<_, Option<String>>(16)?.unwrap_or_else(|| "public".to_string());
+        let down_mute_note: String = row.get::<_, Option<String>>(17)?.unwrap_or_default();
 
         let last_seen = last_seen_str.and_then(|s| {
             DateTime::parse_from_rfc3339(&s)
@@ -855,10 +946,30 @@ impl Database {
             .map(|dt| dt.with_timezone(&Utc))
             .unwrap_or_else(|_| Utc::now());
 
-        // Consider device ON (Hidup) if telemetry received within last 60 seconds
-        let online = last_seen
-            .map(|ts| Utc::now() - ts < Duration::seconds(60))
-            .unwrap_or(false);
+        let device_type = DeviceType::from_str_lossy(&device_type_str);
+        let latest_telemetry: Option<TelemetryPayload> =
+            telemetry_json.and_then(|s| serde_json::from_str(&s).ok());
+        let overall_health: Option<OverallHealthSummary> =
+            health_json.and_then(|s| serde_json::from_str(&s).ok());
+
+        // Real-time UP/DOWN:
+        // - Network infra (AP/Switch/Router): follows real Ping/SNMP reachable result from 15s auto-poller
+        // - PC/Laptop: UP if agent heartbeat received within last 60 seconds
+        let online = if device_type.is_network_infra() {
+            let recent = last_seen
+                .map(|ts| Utc::now() - ts < Duration::seconds(90))
+                .unwrap_or(false);
+            let reachable = latest_telemetry
+                .as_ref()
+                .and_then(|t| t.infra_diag.as_ref())
+                .map(|i| i.reachable)
+                .unwrap_or(false);
+            recent && reachable
+        } else {
+            last_seen
+                .map(|ts| Utc::now() - ts < Duration::seconds(60))
+                .unwrap_or(false)
+        };
 
         let ip_to_check = last_reported_ip.as_deref().unwrap_or(&static_ip);
         let ip_mismatch = last_reported_ip
@@ -873,11 +984,6 @@ impl Database {
                 || ip_in_cidr(ip_to_check, &network_block)
         };
 
-        let latest_telemetry: Option<TelemetryPayload> =
-            telemetry_json.and_then(|s| serde_json::from_str(&s).ok());
-        let overall_health: Option<OverallHealthSummary> =
-            health_json.and_then(|s| serde_json::from_str(&s).ok());
-
         Ok(DeviceRecord {
             id,
             mac_address,
@@ -888,9 +994,12 @@ impl Database {
             operator_name,
             department,
             location,
-            device_type: DeviceType::from_str_lossy(&device_type_str),
+            device_type,
             network_block,
             notes,
+            probe_mode,
+            snmp_community,
+            down_mute_note,
             adopted: adopted_i != 0,
             online,
             last_seen,

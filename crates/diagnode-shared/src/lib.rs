@@ -119,6 +119,10 @@ pub struct RegisterDeviceRequest {
     pub network_block: String,
     #[serde(default)]
     pub notes: String,
+    #[serde(default = "default_probe_mode")]
+    pub probe_mode: String, // "ping", "snmp", "ping_snmp"
+    #[serde(default = "default_snmp_community")]
+    pub snmp_community: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -130,6 +134,13 @@ pub struct UpdateDeviceRequest {
     pub device_type: Option<DeviceType>,
     pub network_block: Option<String>,
     pub notes: Option<String>,
+    pub probe_mode: Option<String>,
+    pub snmp_community: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownMuteNoteRequest {
+    pub note: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +202,14 @@ fn default_dhcp_server() -> String {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_probe_mode() -> String {
+    "ping".to_string()
+}
+
+fn default_snmp_community() -> String {
+    "public".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -468,6 +487,12 @@ pub struct DeviceRecord {
     pub device_type: DeviceType,
     pub network_block: String,
     pub notes: String,
+    #[serde(default = "default_probe_mode")]
+    pub probe_mode: String,
+    #[serde(default = "default_snmp_community")]
+    pub snmp_community: String,
+    #[serde(default)]
+    pub down_mute_note: String,
     #[serde(default = "default_true")]
     pub adopted: bool,
     pub online: bool,
@@ -522,6 +547,10 @@ pub struct DashboardStats {
     pub average_health_score: f32,
     pub average_cpu_temp: f32,
     pub ip_mismatch_count: usize,
+    #[serde(default)]
+    pub server_cpu_pct: f32,
+    #[serde(default)]
+    pub server_ram_pct: f32,
 }
 
 // ============================================================================

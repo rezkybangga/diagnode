@@ -136,10 +136,17 @@
           </div>
         </div>
         <div class="navbar-right">
+          <div class="cpu-pill" id="serverCpuPill" title="Penggunaan CPU &amp; RAM Server DiagNode">
+            <i data-feather="cpu"></i>
+            <span id="serverCpuText">CPU: --%</span>
+          </div>
           <div class="live-pill" id="livePill" title="Status koneksi real-time SSE ke server Axum">
             <span class="live-dot"></span>
             <span id="liveText">Live Real-time</span>
           </div>
+          <button class="nav-icon-btn" id="themeToggleBtn" onclick="toggleTheme()" title="Ganti Mode Dark / Light">
+            <i data-feather="moon"></i>
+          </button>
           <button class="nav-icon-btn" onclick="refreshAll()" title="Refresh Data">
             <i data-feather="refresh-cw"></i>
           </button>
@@ -219,6 +226,20 @@
             <div class="form-group">
               <label>Network Block / Subnet</label>
               <input type="text" id="editSubnet" class="form-control" required />
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label>Trigger Monitoring (AP / Switch / Router)</label>
+              <select id="editProbeMode" class="form-control">
+                <option value="ping">ICMP Ping (Real-time)</option>
+                <option value="snmp">SNMP v2c (UDP 161)</option>
+                <option value="ping_snmp">Ping + SNMP (Gabungan)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>SNMP Community</label>
+              <input type="text" id="editSnmpComm" class="form-control mono" placeholder="public" />
             </div>
           </div>
           <div class="form-group">
@@ -394,6 +415,33 @@
       <div class="modal-footer">
         <button type="button" class="btn btn-light" onclick="closeLogModal()">Tutup</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Down Notification Mute Note Modal -->
+  <div class="modal-backdrop hidden" id="downNoteModal">
+    <div class="modal-card" style="max-width:480px;">
+      <div class="modal-header">
+        <h5>Beri Catatan &amp; Hentikan Notif DOWN</h5>
+        <button class="icon-close" onclick="closeDownNoteModal()"><i data-feather="x"></i></button>
+      </div>
+      <form onsubmit="submitDownNote(event)">
+        <div class="modal-body">
+          <input type="hidden" id="downNoteMac" />
+          <p class="text-muted" style="font-size:13px;margin-bottom:12px;" id="downNoteTargetInfo"></p>
+          <div class="form-group">
+            <label>Catatan Alasan Perangkat DOWN *</label>
+            <textarea id="downNoteInput" class="form-control" rows="3" placeholder="Contoh: Perangkat sedang rusak / sedang diperbaiki di teknisi" required></textarea>
+          </div>
+          <p class="text-muted" style="font-size:12px;">
+            Setelah catatan disimpan, notifikasi DOWN untuk perangkat ini tidak akan muncul lagi sampai perangkat kembali <strong>UP</strong>.
+          </p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-light" onclick="closeDownNoteModal()">Batal</button>
+          <button type="submit" class="btn btn-primary">Simpan Catatan &amp; Hentikan Notif</button>
+        </div>
+      </form>
     </div>
   </div>
 

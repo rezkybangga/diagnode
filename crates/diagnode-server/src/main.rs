@@ -15,12 +15,19 @@ use axum::{
 use db::Database;
 use diagnode_shared::{
     AdoptDeviceRequest, CreateNetworkConfigRequest, CreateSiteGroupRequest, CreateUserRequest,
-    LoginRequest, PingResult, RegisterDeviceRequest, TelemetryPayload, UpdateDeviceRequest,
-    UpdateUserRequest, UserInfo, UserRole,
+    DeviceRecord, DownMuteNoteRequest, LoginRequest, PingResult, RegisterDeviceRequest,
+    TelemetryPayload, UpdateDeviceRequest, UpdateUserRequest, UserInfo, UserRole,
 };
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
-use std::{convert::Infallible, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    convert::Infallible,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use sysinfo::System;
 use tokio::sync::broadcast;
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 use tower_http::{
@@ -34,6 +41,7 @@ use tracing::info;
 struct AppState {
     db: Database,
     events_tx: broadcast::Sender<String>,
+    sys_info: Arc<Mutex<System>>,
 }
 
 #[derive(Serialize)]
@@ -155,7 +163,41 @@ async fn main() {
     }
 
     let (events_tx, _) = broadcast::channel::<String>(256);
-    let state = AppState { db, events_tx };
+    let mut sys = System::new();
+    sys.refresh_cpu_all();
+    sys.refresh_memory();
+    let sys_info = Arc::new(Mutex::new(sys));
+    let state = AppState {
+        db: db.clone(),
+        events_tx: events_tx.clone(),
+        sys_info: sys_info.clone(),
+    };
+
+    // Background 15-second real-time Ping/SNMP poller for Access Points, Switch Manage & Routers
+    {
+        let poller_db = db.clone();
+        let poller_tx = events_tx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
+            loop {
+                interval.tick().await;
+                let infra_devices: Vec<DeviceRecord> = poller_db
+                    .list_devices()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|d| d.device_type.is_network_infra())
+                    .collect();
+
+                for dev in infra_devices {
+                    let db_c = poller_db.clone();
+                    let tx_c = poller_tx.clone();
+                    tokio::spawn(async move {
+                        let _ = probe_single_infra_device(&db_c, &tx_c, &dev).await;
+                    });
+                }
+            }
+        });
+    }
 
     let api_router = Router::new()
         // Public endpoints
@@ -178,6 +220,7 @@ async fn main() {
         .route("/devices/:mac/ping", post(api_device_ping))
         .route("/devices/:mac/adopt", post(api_adopt_device))
         .route("/devices/:mac/forget", post(api_forget_device))
+        .route("/devices/:mac/down-note", post(api_set_down_note))
         .route("/devices/:mac/probe", post(api_probe_infra_device))
         .route("/devices/:mac/simulate", post(api_simulate_device))
         .route("/sites", get(api_list_sites).post(api_add_site))
@@ -500,8 +543,27 @@ async fn api_delete_user(
 // -------------------- Monitoring & Device Handlers --------------------
 
 async fn api_stats(State(state): State<AppState>, _auth: AuthUser) -> Response {
+    let (cpu_pct, ram_pct) = {
+        let mut sys = state.sys_info.lock().unwrap();
+        sys.refresh_cpu_all();
+        sys.refresh_memory();
+        let cpu = (sys.global_cpu_usage() * 10.0).round() / 10.0;
+        let tot = sys.total_memory() as f64;
+        let used = sys.used_memory() as f64;
+        let ram = if tot > 0.0 {
+            ((used / tot) * 1000.0).round() as f32 / 10.0
+        } else {
+            0.0
+        };
+        (cpu, ram)
+    };
+
     match state.db.compute_stats() {
-        Ok(stats) => Json(stats).into_response(),
+        Ok(mut stats) => {
+            stats.server_cpu_pct = cpu_pct;
+            stats.server_ram_pct = ram_pct;
+            Json(stats).into_response()
+        }
         Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -828,6 +890,24 @@ async fn api_delete_site(
     }
 }
 
+async fn api_set_down_note(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Path(mac): Path<String>,
+    Json(req): Json<DownMuteNoteRequest>,
+) -> Response {
+    match state.db.set_down_mute_note(&mac, &req.note) {
+        Ok(device) => {
+            let _ = state.events_tx.send(
+                serde_json::json!({ "type": "down_note_updated", "mac": device.mac_address })
+                    .to_string(),
+            );
+            Json(device).into_response()
+        }
+        Err(msg) => err_response(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
 async fn api_probe_infra_device(
     State(state): State<AppState>,
     _auth: AuthUser,
@@ -839,6 +919,17 @@ async fn api_probe_infra_device(
         Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
+    match probe_single_infra_device(&state.db, &state.events_tx, &device).await {
+        Ok(updated) => Json(updated).into_response(),
+        Err(msg) => err_response(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn probe_single_infra_device(
+    db: &Database,
+    events_tx: &broadcast::Sender<String>,
+    device: &DeviceRecord,
+) -> Result<DeviceRecord, String> {
     let target_ip_str = device
         .last_reported_ip
         .as_deref()
@@ -847,40 +938,66 @@ async fn api_probe_infra_device(
         .trim()
         .to_string();
 
-    let Ok(valid_ip) = target_ip_str.parse::<std::net::IpAddr>() else {
-        return err_response(StatusCode::BAD_REQUEST, "Alamat IP perangkat tidak valid");
-    };
+    let valid_ip = target_ip_str
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| "Alamat IP perangkat tidak valid".to_string())?;
     let ip_arg = valid_ip.to_string();
+    let mode = device.probe_mode.to_ascii_lowercase();
+    let community = if device.snmp_community.trim().is_empty() {
+        "public".to_string()
+    } else {
+        device.snmp_community.trim().to_string()
+    };
 
-    let (ping_res, open_ports) = tokio::task::spawn_blocking(move || {
-        let p = run_single_icmp_ping(&ip_arg);
+    let mode_c = mode.clone();
+    let comm_c = community.clone();
+    let (ping_res, snmp_ok, snmp_ms, open_ports) = tokio::task::spawn_blocking(move || {
+        let do_ping = mode_c != "snmp";
+        let do_snmp = mode_c == "snmp" || mode_c == "ping_snmp";
+
+        let p = if do_ping {
+            run_single_icmp_ping(&ip_arg)
+        } else {
+            PingResult {
+                ip: ip_arg.clone(),
+                reachable: false,
+                latency_ms: None,
+                ttl: None,
+                output_line: "Mode SNMP".to_string(),
+                timestamp: chrono::Utc::now(),
+            }
+        };
+
+        let (s_ok, s_ms) = if do_snmp {
+            run_snmp_v2c_probe(valid_ip, &comm_c)
+        } else {
+            (false, None)
+        };
+
         let candidate_ports: [u16; 6] = [22, 80, 443, 8291, 8080, 8443];
         let mut open = Vec::new();
         for port in candidate_ports {
             let addr = std::net::SocketAddr::new(valid_ip, port);
-            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(450)).is_ok() {
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(350)).is_ok() {
                 open.push(port);
             }
         }
-        (p, open)
+        (p, s_ok, s_ms, open)
     })
     .await
-    .unwrap_or_else(|_| {
-        (
-            PingResult {
-                ip: target_ip_str.clone(),
-                reachable: false,
-                latency_ms: None,
-                ttl: None,
-                output_line: "Probe error".to_string(),
-                timestamp: chrono::Utc::now(),
-            },
-            vec![],
-        )
-    });
+    .map_err(|e| format!("Probe task error: {e}"))?;
 
-    let reachable = ping_res.reachable || !open_ports.is_empty();
-    let payload = seed::build_infra_telemetry(
+    let reachable = if mode == "snmp" {
+        snmp_ok
+    } else if mode == "ping_snmp" {
+        ping_res.reachable || snmp_ok || !open_ports.is_empty()
+    } else {
+        ping_res.reachable || !open_ports.is_empty()
+    };
+
+    let latency_ms = ping_res.latency_ms.or(snmp_ms);
+
+    let mut payload = seed::build_infra_telemetry(
         &device.mac_address,
         &target_ip_str,
         &device.network_block,
@@ -888,23 +1005,91 @@ async fn api_probe_infra_device(
         &device.operator_name,
         &device.notes,
         reachable,
-        ping_res.latency_ms,
+        latency_ms,
         open_ports,
     );
 
-    match state.db.ingest_telemetry(payload) {
-        Ok((updated, health)) => {
-            let _ = state.events_tx.send(
-                serde_json::json!({
-                    "type": "telemetry",
-                    "mac": updated.mac_address,
-                    "score": health.score
-                })
-                .to_string(),
+    if let Some(inf) = payload.infra_diag.as_mut() {
+        let mode_lbl = match mode.as_str() {
+            "snmp" => format!("SNMPv2c (community: {})", community),
+            "ping_snmp" => format!("Ping + SNMPv2c ({})", community),
+            _ => "ICMP Ping + Port Check".to_string(),
+        };
+        if reachable {
+            inf.detail = format!(
+                "[Trigger: {mode_lbl}] Status UP — respon {:.1} ms{}",
+                latency_ms.unwrap_or(1.0),
+                if snmp_ok { " (SNMP UDP/161 OK)" } else { "" }
             );
-            Json(updated).into_response()
+        } else {
+            inf.detail = format!(
+                "[Trigger: {mode_lbl}] Status DOWN — IP {} tidak merespons.",
+                target_ip_str
+            );
         }
-        Err(msg) => err_response(StatusCode::INTERNAL_SERVER_ERROR, msg),
+    }
+
+    let (updated, health) = db.ingest_telemetry(payload)?;
+    let _ = events_tx.send(
+        serde_json::json!({
+            "type": "infra_probe",
+            "mac": updated.mac_address,
+            "online": updated.online,
+            "score": health.score
+        })
+        .to_string(),
+    );
+    Ok(updated)
+}
+
+/// Pure-Rust SNMPv2c UDP/161 GetRequest for sysDescr (1.3.6.1.2.1.1.1.0)
+fn run_snmp_v2c_probe(ip: std::net::IpAddr, community: &str) -> (bool, Option<f32>) {
+    let bind_addr = if ip.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let Ok(sock) = std::net::UdpSocket::bind(bind_addr) else {
+        return (false, None);
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(900)));
+    let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
+
+    // Build minimal ASN.1 BER SNMPv2c GetRequest for OID 1.3.6.1.2.1.1.1.0 (sysDescr.0)
+    let comm = community.as_bytes();
+    let oid_val: [u8; 10] = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00];
+    let varbind_inner: Vec<u8> = [oid_val.as_slice(), &[0x05, 0x00]].concat();
+    let mut varbind = vec![0x30, varbind_inner.len() as u8];
+    varbind.extend_from_slice(&varbind_inner);
+    let mut varbind_list = vec![0x30, varbind.len() as u8];
+    varbind_list.extend_from_slice(&varbind);
+
+    let mut pdu_body = vec![
+        0x02, 0x02, 0x12, 0x34, // request-id
+        0x02, 0x01, 0x00,       // error-status = 0
+        0x02, 0x01, 0x00,       // error-index = 0
+    ];
+    pdu_body.extend_from_slice(&varbind_list);
+    let mut pdu = vec![0xa0, pdu_body.len() as u8]; // GetRequest-PDU
+    pdu.extend_from_slice(&pdu_body);
+
+    let mut msg_body = vec![0x02, 0x01, 0x01]; // version = 1 (SNMPv2c)
+    msg_body.push(0x04); // OCTET STRING community
+    msg_body.push(comm.len().min(64) as u8);
+    msg_body.extend_from_slice(&comm[..comm.len().min(64)]);
+    msg_body.extend_from_slice(&pdu);
+
+    let mut packet = vec![0x30, msg_body.len() as u8];
+    packet.extend_from_slice(&msg_body);
+
+    let start = std::time::Instant::now();
+    let target = std::net::SocketAddr::new(ip, 161);
+    if sock.send_to(&packet, target).is_err() {
+        return (false, None);
+    }
+    let mut buf = [0u8; 1500];
+    match sock.recv_from(&mut buf) {
+        Ok((n, _)) if n > 10 && buf[0] == 0x30 => {
+            let ms = (start.elapsed().as_secs_f32() * 1000.0 * 10.0).round() / 10.0;
+            (true, Some(ms))
+        }
+        _ => (false, None),
     }
 }
 

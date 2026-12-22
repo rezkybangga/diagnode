@@ -25,7 +25,98 @@ const state = {
   autoPingTimer: null,
   logRefreshTimer: null,
   pingLines: [],
+  downNotifiedAt: {},
 };
+
+// -------------------- Theme (Light / Dark) --------------------
+function applySavedTheme() {
+  const saved = localStorage.getItem('diagnode_theme') || 'light';
+  const isDark = saved === 'dark';
+  document.body.classList.toggle('dark-theme', isDark);
+  const btn = document.getElementById('themeToggleBtn');
+  if (btn) {
+    btn.innerHTML = isDark ? '<i data-feather="sun"></i>' : '<i data-feather="moon"></i>';
+    btn.title = isDark ? 'Ganti ke Mode Light' : 'Ganti ke Mode Dark';
+  }
+  if (window.feather) feather.replace();
+}
+
+function toggleTheme() {
+  const isDark = !document.body.classList.contains('dark-theme');
+  localStorage.setItem('diagnode_theme', isDark ? 'dark' : 'light');
+  applySavedTheme();
+  renderCurrentView();
+}
+
+// -------------------- Live DOWN Alert Toast (with Mute Note) --------------------
+function showDownAlertToast(d) {
+  const container = document.getElementById('toastContainer');
+  if (!container) return;
+  const el = document.createElement('div');
+  el.className = 'toast down-alert';
+  el.innerHTML = `
+    <div style="font-weight:600;color:#ff809f;">&#9888; PERANGKAT DOWN: ${esc(d.operator_name)}</div>
+    <div style="font-size:12px;color:#e2e8f0;margin-top:2px;">
+      IP ${esc(d.static_ip)} (${esc(d.department)}) sedang tidak aktif / tidak merespons.
+    </div>
+    <button type="button" class="toast-action-btn" onclick="openDownNoteModal('${esc(d.mac_address)}'); this.parentElement.remove();">
+      Beri Catatan / Hentikan Notif
+    </button>
+  `;
+  container.appendChild(el);
+  setTimeout(() => el.remove(), 9000);
+}
+
+function checkDownDeviceNotifications(devices) {
+  const now = Date.now();
+  const downRegistered = devices.filter(
+    (d) => d.adopted !== false && !d.online && !(d.down_mute_note && d.down_mute_note.trim())
+  );
+  let shown = 0;
+  for (const d of downRegistered) {
+    if (shown >= 2) break;
+    const lastTs = state.downNotifiedAt[d.mac_address] || 0;
+    if (now - lastTs >= 40000) {
+      state.downNotifiedAt[d.mac_address] = now;
+      showDownAlertToast(d);
+      shown++;
+    }
+  }
+}
+
+function openDownNoteModal(mac) {
+  const d = state.devices.find((x) => x.mac_address === mac);
+  if (!d) return;
+  document.getElementById('downNoteMac').value = d.mac_address;
+  document.getElementById('downNoteTargetInfo').innerHTML =
+    `Perangkat: <strong>${esc(d.operator_name)}</strong> (<span class="mono">${esc(d.static_ip)}</span> &bull; ${esc(d.department)})`;
+  document.getElementById('downNoteInput').value = d.down_mute_note || '';
+  document.getElementById('downNoteModal').classList.remove('hidden');
+  if (window.feather) feather.replace();
+}
+
+function closeDownNoteModal() {
+  document.getElementById('downNoteModal').classList.add('hidden');
+}
+
+async function submitDownNote(e) {
+  e.preventDefault();
+  const mac = document.getElementById('downNoteMac').value;
+  const note = document.getElementById('downNoteInput').value.trim();
+  if (!note) return;
+  try {
+    await fetchJSON(`/api/devices/${encodeURIComponent(mac)}/down-note`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note }),
+    });
+    closeDownNoteModal();
+    showToast('Catatan tersimpan — notifikasi DOWN perangkat ini dihentikan.', 'success');
+    await refreshAll(true, true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
 
 function isAdmin() {
   return state.user?.role === 'admin';
@@ -143,6 +234,13 @@ function openActionMenu(event, mac) {
       isInfra
         ? `<button class="action-menu-item" onclick="closeActionMenu(); triggerProbe('${esc(mac)}')">
              &#9889; Cek Kesehatan (Probe)
+           </button>`
+        : ''
+    }
+    ${
+      !d.online && d.adopted !== false
+        ? `<button class="action-menu-item" onclick="closeActionMenu(); openDownNoteModal('${esc(mac)}')">
+             &#128221; Catatan DOWN (Hentikan Notif)
            </button>`
         : ''
     }
@@ -404,6 +502,19 @@ async function refreshAll(silent = false, forceRender = false) {
     const bellDot = document.getElementById('bellDot');
     if (badge) badge.textContent = alertCount;
     if (bellDot) bellDot.classList.toggle('hidden', alertCount === 0);
+
+    // Update Server CPU % pill in top navbar
+    const cpuEl = document.getElementById('serverCpuText');
+    const cpuPill = document.getElementById('serverCpuPill');
+    if (cpuEl && typeof stats.server_cpu_pct === 'number') {
+      cpuEl.textContent = `CPU: ${stats.server_cpu_pct.toFixed(1)}%`;
+      if (cpuPill) {
+        cpuPill.title = `Server CPU: ${stats.server_cpu_pct.toFixed(1)}% | Server RAM: ${(stats.server_ram_pct || 0).toFixed(1)}%`;
+      }
+    }
+
+    // Trigger real-time DOWN notifications for registered devices without a mute note
+    checkDownDeviceNotifications(devices);
 
     // Jangan timpa DOM form saat user sedang mengetik di halaman Site/Group, Blok IP, Registrasi, atau User
     if (forceRender || !silent || !isFormViewOrTyping()) {
@@ -760,6 +871,7 @@ function renderDeviceTableHtml(list) {
           <td>
             ${powerStatusBadge(d.online)}
             <div class="text-muted" style="font-size:11px;margin-top:3px;">${formatTimeAgo(d.last_seen)}</div>
+            ${!d.online && d.down_mute_note ? `<div class="badge badge-neutral" style="margin-top:3px;font-size:10.5px;white-space:normal;" title="Notif dihentikan">&#128263; ${esc(d.down_mute_note)}</div>` : ''}
           </td>
           <td>${agentStatusBadge}</td>
           <td>
@@ -912,11 +1024,13 @@ function renderAccessPoints(root) {
         ? `${inf.board_temp_c.toFixed(0)}°C &bull; ${inf.poe_watts > 0 ? `${inf.poe_watts.toFixed(1)}W PoE` : 'DC'}`
         : '-';
 
+      const triggerLbl = (d.probe_mode || 'ping').toUpperCase().replace('_', '+');
       return `
         <tr>
           <td>
             ${powerStatusBadge(d.online)}
             <div class="text-muted" style="font-size:11px;margin-top:3px;">${formatTimeAgo(d.last_seen)}</div>
+            ${!d.online && d.down_mute_note ? `<div class="badge badge-neutral" style="margin-top:3px;font-size:10.5px;white-space:normal;">&#128263; ${esc(d.down_mute_note)}</div>` : ''}
           </td>
           <td>
             <div style="font-weight:500;color:var(--text-main);">${esc(d.operator_name)}</div>
@@ -924,7 +1038,7 @@ function renderAccessPoints(root) {
           </td>
           <td>
             <div style="font-weight:500;">${vendorModel}</div>
-            <div class="mono text-muted" style="font-size:11px;">FW: ${esc(inf?.firmware_version || '-')}</div>
+            <div class="mono text-muted" style="font-size:11px;">FW: ${esc(inf?.firmware_version || '-')} &bull; <span class="badge badge-primary" style="padding:1px 5px;font-size:10px;">${triggerLbl}</span></div>
           </td>
           <td>
             <div class="mono">${esc(d.mac_address)}</div>
@@ -1024,18 +1138,20 @@ function renderNetworkDevices(root) {
         ? `CPU ${inf.cpu_usage_pct.toFixed(0)}% &bull; ${inf.board_temp_c.toFixed(0)}°C`
         : '-';
 
+      const triggerLbl = (d.probe_mode || 'ping').toUpperCase().replace('_', '+');
       return `
         <tr>
           <td>
             ${powerStatusBadge(d.online)}
             <div class="text-muted" style="font-size:11px;margin-top:3px;">${formatTimeAgo(d.last_seen)}</div>
+            ${!d.online && d.down_mute_note ? `<div class="badge badge-neutral" style="margin-top:3px;font-size:10.5px;white-space:normal;">&#128263; ${esc(d.down_mute_note)}</div>` : ''}
           </td>
           <td>
             <div style="font-weight:500;color:var(--text-main);">${esc(d.operator_name)}</div>
             <div class="text-muted" style="font-size:12px;">${esc(d.department)} &bull; ${esc(d.location)}</div>
           </td>
           <td>
-            ${deviceTypeBadge(d.device_type)}
+            ${deviceTypeBadge(d.device_type)} <span class="badge badge-primary" style="padding:2px 6px;font-size:10px;">${triggerLbl}</span>
             <div style="font-size:12px;margin-top:3px;">${vendorModel}</div>
           </td>
           <td>
@@ -1749,6 +1865,21 @@ function renderRegister(root) {
               <input type="text" id="regSubnet" class="form-control mono" value="${esc(defaultCidr)}" required />
             </div>
 
+            <div class="form-grid-2">
+              <div class="form-group">
+                <label>Trigger Monitoring (AP / Switch / Router)</label>
+                <select id="regProbeMode" class="form-control">
+                  <option value="ping">ICMP Ping (Real-time tiap 15 dtk)</option>
+                  <option value="snmp">SNMP v2c (UDP 161)</option>
+                  <option value="ping_snmp">Ping + SNMP (Gabungan)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label>SNMP Community (jika pakai SNMP)</label>
+                <input type="text" id="regSnmpComm" class="form-control mono" value="public" placeholder="public" />
+              </div>
+            </div>
+
             <div class="form-group">
               <label>Catatan Perangkat</label>
               <textarea id="regNotes" class="form-control" rows="2" placeholder="Contoh: PC operator keuangan, jalur LAN port 12"></textarea>
@@ -2083,6 +2214,8 @@ async function submitRegisterDevice(e) {
     location: document.getElementById('regLoc').value,
     network_block: document.getElementById('regSubnet').value,
     notes: document.getElementById('regNotes').value,
+    probe_mode: document.getElementById('regProbeMode')?.value || 'ping',
+    snmp_community: document.getElementById('regSnmpComm')?.value || 'public',
   };
   try {
     const dev = await fetchJSON('/api/devices', {
@@ -2118,6 +2251,8 @@ function openEditModal(mac) {
   document.getElementById('editLoc').value = d.location;
   document.getElementById('editType').value = d.device_type;
   document.getElementById('editSubnet').value = d.network_block;
+  document.getElementById('editProbeMode').value = d.probe_mode || 'ping';
+  document.getElementById('editSnmpComm').value = d.snmp_community || 'public';
   document.getElementById('editNotes').value = d.notes || '';
   document.getElementById('editModal').classList.remove('hidden');
 }
@@ -2429,6 +2564,8 @@ async function submitEditDevice(e) {
     location: document.getElementById('editLoc').value,
     device_type: document.getElementById('editType').value,
     network_block: document.getElementById('editSubnet').value,
+    probe_mode: document.getElementById('editProbeMode')?.value || 'ping',
+    snmp_community: document.getElementById('editSnmpComm')?.value || 'public',
     notes: document.getElementById('editNotes').value,
   };
   try {
@@ -2708,6 +2845,7 @@ async function deleteUser(id, username) {
 
 // -------------------- Bootstrap --------------------
 document.addEventListener('DOMContentLoaded', async () => {
+  applySavedTheme();
   const sidebar = document.getElementById('sidebar');
   document.getElementById('mobileMenuBtn')?.addEventListener('click', () => sidebar.classList.toggle('open'));
   document.getElementById('sidebarToggle')?.addEventListener('click', () => sidebar.classList.toggle('open'));
