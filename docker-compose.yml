@@ -1,0 +1,19 @@
+services:
+  diagnode:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: diagnode-server
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    environment:
+      - DIAGNODE_BIND=0.0.0.0:8090
+      - DIAGNODE_DB=/data/diagnode.db
+      - DIAGNODE_WEB_DIR=/app/web
+      - RUST_LOG=diagnode_server=info,tower_http=info
+    volumes:
+      - diagnode_data:/data
+
+volumes:
+  diagnode_data:
