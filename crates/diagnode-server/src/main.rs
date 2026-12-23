@@ -217,7 +217,7 @@ async fn main() {
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|d| {
-                        d.device_type == diagnode_shared::DeviceType::AccessPoint
+                        d.device_type.is_network_infra()
                             && d.auto_reboot_enabled
                             && d.auto_reboot_interval_days >= 1
                             && !d.ssh_username.trim().is_empty()

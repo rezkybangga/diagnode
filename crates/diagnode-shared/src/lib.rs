@@ -553,6 +553,8 @@ pub struct DeviceRecord {
     pub adopted: bool,
     pub online: bool,
     pub last_seen: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub status_changed_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub overall_health: Option<OverallHealthSummary>,
     pub latest_telemetry: Option<TelemetryPayload>,

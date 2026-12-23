@@ -164,6 +164,10 @@ impl Database {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN status_changed_at TEXT",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''",
             [],
         );
@@ -672,14 +676,47 @@ impl Database {
             .unwrap_or(true);
 
         let conn = self.conn.lock().unwrap();
+        let status_changed = match was_online {
+            Some(prev) if prev != is_up_now => true,
+            None => true,
+            _ => false,
+        };
         if is_up_now {
+            if status_changed {
+                conn.execute(
+                    "UPDATE devices SET
+                        last_reported_ip = ?1,
+                        last_seen = ?2,
+                        latest_telemetry_json = ?3,
+                        latest_health_json = ?4,
+                        down_mute_note = '',
+                        status_changed_at = ?2
+                     WHERE mac_address = ?5",
+                    params![payload.reported_ip, ts, telemetry_json, health_json, mac],
+                )
+                .map_err(|e| format!("Gagal menyimpan telemetry: {e}"))?;
+            } else {
+                conn.execute(
+                    "UPDATE devices SET
+                        last_reported_ip = ?1,
+                        last_seen = ?2,
+                        latest_telemetry_json = ?3,
+                        latest_health_json = ?4,
+                        down_mute_note = '',
+                        status_changed_at = COALESCE(status_changed_at, ?2)
+                     WHERE mac_address = ?5",
+                    params![payload.reported_ip, ts, telemetry_json, health_json, mac],
+                )
+                .map_err(|e| format!("Gagal menyimpan telemetry: {e}"))?;
+            }
+        } else if status_changed {
             conn.execute(
                 "UPDATE devices SET
                     last_reported_ip = ?1,
                     last_seen = ?2,
                     latest_telemetry_json = ?3,
                     latest_health_json = ?4,
-                    down_mute_note = ''
+                    status_changed_at = ?2
                  WHERE mac_address = ?5",
                 params![payload.reported_ip, ts, telemetry_json, health_json, mac],
             )
@@ -690,7 +727,8 @@ impl Database {
                     last_reported_ip = ?1,
                     last_seen = ?2,
                     latest_telemetry_json = ?3,
-                    latest_health_json = ?4
+                    latest_health_json = ?4,
+                    status_changed_at = COALESCE(status_changed_at, ?2)
                  WHERE mac_address = ?5",
                 params![payload.reported_ip, ts, telemetry_json, health_json, mac],
             )
@@ -1029,7 +1067,8 @@ impl Database {
             "SELECT id, mac_address, static_ip, last_reported_ip, operator_name, department,
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
                     latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model,
-                    ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at, auto_reboot_time
+                    ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at, auto_reboot_time,
+                    status_changed_at
              FROM devices WHERE mac_address = ?1",
         )?;
         stmt.query_row(params![mac], |row| Self::map_device_row(row, &networks))
@@ -1043,7 +1082,8 @@ impl Database {
             "SELECT id, mac_address, static_ip, last_reported_ip, operator_name, department,
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
                     latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model,
-                    ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at, auto_reboot_time
+                    ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at, auto_reboot_time,
+                    status_changed_at
              FROM devices ORDER BY adopted ASC, department ASC, operator_name ASC",
         )?;
         let rows = stmt.query_map([], |row| Self::map_device_row(row, &networks))?;
@@ -1224,6 +1264,9 @@ impl Database {
             .get::<_, Option<String>>(24)?
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "03:00".to_string());
+        let status_changed_at: Option<DateTime<Utc>> = row
+            .get::<_, Option<String>>(25)?
+            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok().map(|dt| dt.with_timezone(&Utc)));
 
         let last_seen = last_seen_str.and_then(|s| {
             DateTime::parse_from_rfc3339(&s)
@@ -1298,6 +1341,7 @@ impl Database {
             adopted: adopted_i != 0,
             online,
             last_seen,
+            status_changed_at,
             created_at,
             overall_health,
             latest_telemetry,

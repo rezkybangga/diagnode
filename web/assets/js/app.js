@@ -256,13 +256,9 @@ function openActionMenu(event, mac) {
       isInfra
         ? `<button class="action-menu-item" onclick="closeActionMenu(); triggerProbe('${esc(mac)}')">
              &#9889; Cek Kesehatan (Probe)
-           </button>`
-        : ''
-    }
-    ${
-      d.device_type === 'access_point'
-        ? `<button class="action-menu-item" onclick="closeActionMenu(); openRebootApModal('${esc(mac)}')">
-             &#8635; Reboot AP (SSH)
+           </button>
+           <button class="action-menu-item" onclick="closeActionMenu(); openRebootApModal('${esc(mac)}')">
+             &#8635; Reboot / Jadwal (SSH)
            </button>`
         : ''
     }
@@ -368,11 +364,34 @@ function formatTimeAgo(iso) {
 }
 
 function formatUptime(secs) {
-  if (!secs) return '-';
-  const d = Math.floor(secs / 86400);
+  if (!secs || secs < 0) return '-';
+  const mo = Math.floor(secs / (30 * 86400));
+  const d = Math.floor((secs % (30 * 86400)) / 86400);
   const h = Math.floor((secs % 86400) / 3600);
   const m = Math.floor((secs % 3600) / 60);
-  return d > 0 ? `${d}h ${h}j ${m}m` : `${h} jam ${m} mnt`;
+  if (mo > 0) return d > 0 ? `${mo} bln ${d} hari` : `${mo} bln ${h} jam`;
+  if (d > 0) return h > 0 ? `${d} hari ${h} jam` : `${d} hari`;
+  if (h > 0) return m > 0 ? `${h} jam ${m} mnt` : `${h} jam`;
+  if (m > 0) return `${m} mnt`;
+  return '<1 mnt';
+}
+
+function deviceUptimeHtml(d) {
+  const nowMs = Date.now();
+  if (d.online) {
+    let secs = 0;
+    if (!isNetworkInfraType(d.device_type) && d.latest_telemetry?.specs?.uptime_secs > 0) {
+      secs = d.latest_telemetry.specs.uptime_secs;
+    } else {
+      const refIso = d.status_changed_at || d.created_at || d.last_seen;
+      if (refIso) secs = Math.max(0, Math.floor((nowMs - new Date(refIso).getTime()) / 1000));
+    }
+    return `<div class="text-muted" style="font-size:11px;margin-top:3px;" title="Durasi aktif (Uptime)">Up: <strong>${formatUptime(secs)}</strong></div>`;
+  }
+  const downIso = d.status_changed_at || d.last_seen || d.created_at;
+  if (!downIso) return `<div class="text-muted" style="font-size:11px;margin-top:3px;">Belum pernah UP</div>`;
+  const downSecs = Math.max(0, Math.floor((nowMs - new Date(downIso).getTime()) / 1000));
+  return `<div class="text-muted" style="font-size:11px;margin-top:3px;" title="Durasi sejak DOWN">Down: <strong>${formatUptime(downSecs)}</strong></div>`;
 }
 
 // -------------------- API Calls & Auth --------------------
@@ -898,14 +917,6 @@ function renderDashboard(root) {
         <h3 class="page-title">Dashboard Ulasan Lengkap Infrastruktur &amp; Hardware</h3>
         <p class="page-subtitle">Ringkasan real-time Access Point, Switch Manage, Router, dan PC/Laptop per Site / Group</p>
       </div>
-      <div class="header-actions">
-        <button class="btn btn-light" onclick="openScanModal('access_point')">
-          <i data-feather="search"></i> Scan Blok IP
-        </button>
-        <button class="btn btn-primary" onclick="navigate('register')">
-          <i data-feather="plus"></i> Daftarkan Perangkat
-        </button>
-      </div>
     </div>
 
     <div class="grid-4">
@@ -1149,7 +1160,7 @@ function renderDeviceTableHtml(list) {
         <tr class="${!isAdopted ? 'row-pending' : ''}">
           <td>
             ${powerStatusBadge(d.online)}
-            <div class="text-muted" style="font-size:11px;margin-top:3px;">${formatTimeAgo(d.last_seen)}</div>
+            ${deviceUptimeHtml(d)}
             ${!d.online && d.down_mute_note ? `<div class="badge badge-neutral" style="margin-top:3px;font-size:10.5px;white-space:normal;" title="Notif dihentikan">&#128263; ${esc(d.down_mute_note)}</div>` : ''}
           </td>
           <td>${agentStatusBadge}</td>
@@ -1343,7 +1354,7 @@ function renderAccessPoints(root) {
         <tr>
           <td>
             ${powerStatusBadge(d.online)}
-            <div class="text-muted" style="font-size:11px;margin-top:3px;">${formatTimeAgo(d.last_seen)}</div>
+            ${deviceUptimeHtml(d)}
             ${!d.online && d.down_mute_note ? `<div class="badge badge-neutral" style="margin-top:3px;font-size:10.5px;white-space:normal;">&#128263; ${esc(d.down_mute_note)}</div>` : ''}
           </td>
           <td>
@@ -1378,12 +1389,9 @@ function renderAccessPoints(root) {
     <div class="page-header">
       <div>
         <h3 class="page-title">Monitoring Access Point (UniFi &amp; Merek Lainnya)</h3>
-        <p class="page-subtitle">Pemantauan agentless kondisi Access Point (UP/DOWN, Ping, Uplink Gigabit, Client, Suhu, PoE &amp; SSH Reboot)</p>
+        <p class="page-subtitle">Pemantauan agentless kondisi Access Point (UP/DOWN, Uptime, Ping, Uplink Gigabit, Client, Suhu, PoE &amp; SSH Reboot)</p>
       </div>
       <div class="header-actions">
-        <button class="btn btn-light" onclick="openScanModal('access_point')">
-          <i data-feather="search"></i> Scan Blok IP &amp; Adopt Massal
-        </button>
         <button class="btn btn-primary" onclick="state.registerTab='access_point'; navigate('register')">
           <i data-feather="plus"></i> Tambah Access Point
         </button>
@@ -1505,11 +1513,15 @@ function renderNetworkDevices(root) {
         : '-';
 
       const triggerLbl = (d.probe_mode || 'ping').toUpperCase().replace('_', '+');
+      const sshReady = d.ssh_username && d.ssh_username.trim() ? '<span class="badge badge-high" style="padding:1px 5px;font-size:10px;margin-left:3px;" title="SSH tersimpan permanen">SSH OK</span>' : '';
+      const schedBadge = d.auto_reboot_enabled
+        ? `<span class="badge badge-medium" style="padding:1px 5px;font-size:10px;margin-left:3px;" title="Auto-Restart aktif setiap ${d.auto_reboot_interval_days || 7} hari jam ${esc(d.auto_reboot_time || '03:00')} WIB">Auto-Reboot ${d.auto_reboot_interval_days || 7}h @ ${esc(d.auto_reboot_time || '03:00')}</span>`
+        : '';
       return `
         <tr>
           <td>
             ${powerStatusBadge(d.online)}
-            <div class="text-muted" style="font-size:11px;margin-top:3px;">${formatTimeAgo(d.last_seen)}</div>
+            ${deviceUptimeHtml(d)}
             ${!d.online && d.down_mute_note ? `<div class="badge badge-neutral" style="margin-top:3px;font-size:10.5px;white-space:normal;">&#128263; ${esc(d.down_mute_note)}</div>` : ''}
           </td>
           <td>
@@ -1517,7 +1529,7 @@ function renderNetworkDevices(root) {
             <div class="text-muted" style="font-size:12px;">${esc(d.department)} &bull; ${esc(d.location)}</div>
           </td>
           <td>
-            ${deviceTypeBadge(d.device_type)} <span class="badge badge-primary" style="padding:2px 6px;font-size:10px;">${triggerLbl}</span>
+            ${deviceTypeBadge(d.device_type)} <span class="badge badge-primary" style="padding:2px 6px;font-size:10px;">${triggerLbl}</span>${sshReady}${schedBadge}
             <div style="font-size:12px;margin-top:3px;">${vendorModel}</div>
           </td>
           <td>
@@ -1544,12 +1556,9 @@ function renderNetworkDevices(root) {
     <div class="page-header">
       <div>
         <h3 class="page-title">Monitoring Switch Manage &amp; Router (MikroTik / Lainnya)</h3>
-        <p class="page-subtitle">Pemantauan agentless Switch Manage &amp; Router (UP/DOWN, Ping, Port Manajemen 8291/22/80/443, Uplink &amp; Performa)</p>
+        <p class="page-subtitle">Pemantauan agentless Switch Manage &amp; Router (UP/DOWN, Uptime, Ping, Port Manajemen, Uplink, Performa &amp; SSH Reboot)</p>
       </div>
       <div class="header-actions">
-        <button class="btn btn-light" onclick="openScanModal('switch_manage')">
-          <i data-feather="search"></i> Scan Blok IP &amp; Adopt Massal
-        </button>
         <button class="btn btn-primary" onclick="state.registerTab='switch_router'; navigate('register')">
           <i data-feather="plus"></i> Tambah Switch / Router
         </button>
@@ -1678,9 +1687,9 @@ async function renderDeviceDetail(root) {
                </button>`
         }
         ${
-          d.device_type === 'access_point'
+          isNetworkInfraType(d.device_type)
             ? `<button class="btn btn-outline-primary" onclick="openRebootApModal('${esc(d.mac_address)}')">
-                 <i data-feather="rotate-cw"></i> Reboot AP (SSH)
+                 <i data-feather="rotate-cw"></i> Reboot / Jadwal (SSH)
                </button>`
             : ''
         }
@@ -2244,13 +2253,6 @@ function renderRegister(root) {
         <h3 class="page-title">Registrasi Perangkat Per Kategori</h3>
         <p class="page-subtitle">Pilih kategori perangkat yang ingin didaftarkan agar data tidak tercampur</p>
       </div>
-      ${
-        !isPc
-          ? `<button class="btn btn-light" onclick="openScanModal('${isAp ? 'access_point' : 'switch_manage'}')">
-               <i data-feather="search"></i> Scan Blok IP &amp; Adopt Massal
-             </button>`
-          : ''
-      }
     </div>
 
     <div class="tab-bar">
@@ -2337,11 +2339,11 @@ function renderRegister(root) {
             }
 
             ${
-              isAp
+              !isPc
                 ? `<div class="form-grid-2">
                      <div class="form-group">
-                       <label>Skema SSH Username (UniFi / AP)</label>
-                       <input type="text" id="regSshUser" class="form-control mono" placeholder="Contoh: ubnt" autocomplete="off" />
+                       <label>Skema SSH Username (AP / Switch)</label>
+                       <input type="text" id="regSshUser" class="form-control mono" placeholder="Contoh: ubnt / admin" autocomplete="off" />
                      </div>
                      <div class="form-group">
                        <label>Skema SSH Password</label>
