@@ -1013,7 +1013,7 @@ body.dark-theme .apexcharts-tooltip-title {
   border-radius: 6px;
   box-shadow: 0 10px 30px rgba(15, 23, 42, 0.16);
   padding: 5px;
-  z-index: 1050;
+  z-index: 3000;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1374,15 +1374,18 @@ table.noble-table tbody tr:hover {
   gap: 10px;
 }
 
-/* Toast */
+/* Toast — diposisikan di kiri bawah agar tidak pernah menghalangi menu Aksi di kanan */
 .toast-container {
   position: fixed;
-  bottom: 22px;
-  right: 22px;
-  z-index: 1200;
+  bottom: 18px;
+  left: 20px;
+  right: auto;
+  z-index: 1100;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
+  max-width: 320px;
+  pointer-events: none;
 }
 
 .toast {
@@ -1393,6 +1396,39 @@ table.noble-table tbody tr:hover {
   font-size: 13px;
   box-shadow: 0 10px 25px rgba(0, 0, 0, 0.2);
   border-left: 4px solid var(--primary);
+  pointer-events: auto;
+  position: relative;
+}
+
+.toast-close-btn {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  background: transparent;
+  border: none;
+  color: #94a3b8;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.toast-close-btn:hover {
+  color: #ffffff;
+}
+
+.profile-trigger {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  padding: 3px 6px;
+  border-radius: 6px;
+  transition: background 0.15s ease;
+}
+
+.profile-trigger:hover {
+  background: rgba(101, 113, 255, 0.08);
 }
 .toast.success { border-left-color: var(--success); }
 .toast.error   { border-left-color: var(--danger); }

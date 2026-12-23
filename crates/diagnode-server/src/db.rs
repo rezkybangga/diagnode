@@ -148,6 +148,18 @@ impl Database {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN auto_reboot_enabled INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN auto_reboot_interval_days INTEGER NOT NULL DEFAULT 7",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN last_auto_reboot_at TEXT",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''",
             [],
         );
@@ -285,12 +297,18 @@ impl Database {
         } else {
             req.snmp_community.trim()
         };
+        let auto_days = req.auto_reboot_interval_days.clamp(1, 365);
+        let last_auto_ts: Option<String> = if req.auto_reboot_enabled {
+            Some(now.to_rfc3339())
+        } else {
+            None
+        };
         conn.execute(
             "INSERT INTO devices (
                 id, mac_address, static_ip, operator_name, department, location,
                 device_type, network_block, notes, probe_mode, snmp_community, device_model,
-                ssh_username, ssh_password, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 id,
                 mac,
@@ -306,6 +324,9 @@ impl Database {
                 req.device_model.trim(),
                 req.ssh_username.trim(),
                 req.ssh_password.trim(),
+                if req.auto_reboot_enabled { 1 } else { 0 },
+                auto_days as i64,
+                last_auto_ts,
                 now.to_rfc3339()
             ],
         )
@@ -389,6 +410,22 @@ impl Database {
             Some(p) if !p.is_empty() => p,
             _ => &existing.ssh_password,
         };
+        let auto_reboot_enabled = req
+            .auto_reboot_enabled
+            .unwrap_or(existing.auto_reboot_enabled);
+        let auto_reboot_interval_days = req
+            .auto_reboot_interval_days
+            .unwrap_or(existing.auto_reboot_interval_days)
+            .clamp(1, 365);
+        // When newly enabling auto-reboot and no previous timestamp exists, anchor schedule from now
+        let last_auto_reboot_str: Option<String> = if auto_reboot_enabled {
+            existing
+                .last_auto_reboot_at
+                .map(|dt| dt.to_rfc3339())
+                .or_else(|| Some(Utc::now().to_rfc3339()))
+        } else {
+            existing.last_auto_reboot_at.map(|dt| dt.to_rfc3339())
+        };
 
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -404,8 +441,11 @@ impl Database {
                 snmp_community = ?9,
                 device_model = ?10,
                 ssh_username = ?11,
-                ssh_password = ?12
-             WHERE mac_address = ?13",
+                ssh_password = ?12,
+                auto_reboot_enabled = ?13,
+                auto_reboot_interval_days = ?14,
+                last_auto_reboot_at = ?15
+             WHERE mac_address = ?16",
             params![
                 static_ip,
                 operator_name,
@@ -419,6 +459,9 @@ impl Database {
                 device_model,
                 ssh_username,
                 ssh_password,
+                if auto_reboot_enabled { 1 } else { 0 },
+                auto_reboot_interval_days as i64,
+                last_auto_reboot_str,
                 mac
             ],
         )
@@ -428,6 +471,16 @@ impl Database {
         self.get_device_by_mac(&mac)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Perangkat tidak ditemukan".to_string())
+    }
+
+    pub fn mark_auto_rebooted(&self, mac_raw: &str) -> rusqlite::Result<usize> {
+        let mac = normalize_mac(mac_raw);
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE devices SET last_auto_reboot_at = ?1 WHERE mac_address = ?2",
+            params![now, mac],
+        )
     }
 
     pub fn delete_device(&self, mac_raw: &str) -> rusqlite::Result<usize> {
@@ -933,6 +986,8 @@ impl Database {
                     } else {
                         None
                     },
+                    auto_reboot_enabled: None,
+                    auto_reboot_interval_days: None,
                 };
                 if let Ok(dev) = self.update_device(&mac, &upd) {
                     results.push(dev);
@@ -952,6 +1007,8 @@ impl Database {
                     device_model: chosen_model,
                     ssh_username: req.ssh_username.trim().to_string(),
                     ssh_password: req.ssh_password.clone(),
+                    auto_reboot_enabled: false,
+                    auto_reboot_interval_days: 7,
                 };
                 if let Ok(dev) = self.register_device(&reg) {
                     results.push(dev);
@@ -969,7 +1026,7 @@ impl Database {
             "SELECT id, mac_address, static_ip, last_reported_ip, operator_name, department,
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
                     latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model,
-                    ssh_username, ssh_password
+                    ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at
              FROM devices WHERE mac_address = ?1",
         )?;
         stmt.query_row(params![mac], |row| Self::map_device_row(row, &networks))
@@ -983,7 +1040,7 @@ impl Database {
             "SELECT id, mac_address, static_ip, last_reported_ip, operator_name, department,
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
                     latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model,
-                    ssh_username, ssh_password
+                    ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at
              FROM devices ORDER BY adopted ASC, department ASC, operator_name ASC",
         )?;
         let rows = stmt.query_map([], |row| Self::map_device_row(row, &networks))?;
@@ -1155,6 +1212,11 @@ impl Database {
         let device_model: String = row.get::<_, Option<String>>(18)?.unwrap_or_default();
         let ssh_username: String = row.get::<_, Option<String>>(19)?.unwrap_or_default();
         let ssh_password: String = row.get::<_, Option<String>>(20)?.unwrap_or_default();
+        let auto_reboot_enabled: bool = row.get::<_, Option<i64>>(21)?.unwrap_or(0) != 0;
+        let auto_reboot_interval_days: u32 = row.get::<_, Option<i64>>(22)?.unwrap_or(7).clamp(1, 365) as u32;
+        let last_auto_reboot_at: Option<DateTime<Utc>> = row
+            .get::<_, Option<String>>(23)?
+            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok().map(|dt| dt.with_timezone(&Utc)));
 
         let last_seen = last_seen_str.and_then(|s| {
             DateTime::parse_from_rfc3339(&s)
@@ -1221,6 +1283,9 @@ impl Database {
             device_model,
             ssh_username,
             ssh_password,
+            auto_reboot_enabled,
+            auto_reboot_interval_days,
+            last_auto_reboot_at,
             down_mute_note,
             adopted: adopted_i != 0,
             online,

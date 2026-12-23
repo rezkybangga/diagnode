@@ -9,7 +9,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&display=swap" rel="stylesheet" />
   <script src="https://unpkg.com/feather-icons"></script>
   <script src="https://cdn.jsdelivr.net/npm/apexcharts"></script>
-  <link rel="stylesheet" href="/assets/css/noble-light.css?v=20261223c" />
+  <link rel="stylesheet" href="/assets/css/noble-light.css?v=20261223d" />
 </head>
 <body>
   <!-- NobleUI Light Login Screen -->
@@ -162,10 +162,15 @@
             <span class="bell-indicator hidden" id="bellDot"></span>
           </button>
           <div class="profile-chip">
-            <div class="avatar" id="userAvatar">AD</div>
-            <div class="profile-meta">
-              <span class="profile-name" id="userFullName">Admin Instansi</span>
-              <span class="profile-role" id="userRoleLabel">Admin</span>
+            <div class="profile-trigger" onclick="openOwnProfileModal()" title="Klik untuk ubah foto profil / password">
+              <div class="avatar" id="userAvatar">
+                <img id="userAvatarImg" class="avatar-img hidden" alt="Foto Profil" />
+                <span id="userAvatarText">AD</span>
+              </div>
+              <div class="profile-meta">
+                <span class="profile-name" id="userFullName">Admin Instansi</span>
+                <span class="profile-role" id="userRoleLabel">Admin</span>
+              </div>
             </div>
             <button class="nav-icon-btn" onclick="handleLogout()" title="Keluar / Logout" style="margin-left:4px;">
               <i data-feather="log-out"></i>
@@ -259,8 +264,18 @@
               <input type="text" id="editSshUser" class="form-control mono" placeholder="Contoh: ubnt / admin" autocomplete="off" />
             </div>
             <div class="form-group">
-              <label>SSH Password (kosongkan jika tidak diubah)</label>
+              <label>SSH Password (tersimpan permanen)</label>
               <input type="password" id="editSshPass" class="form-control mono" placeholder="Password SSH AP" autocomplete="new-password" />
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-group" style="display:flex;align-items:center;gap:8px;padding-top:22px;">
+              <input type="checkbox" id="editAutoRebootEnabled" style="width:16px;height:16px;cursor:pointer;" />
+              <label for="editAutoRebootEnabled" style="margin:0;cursor:pointer;font-weight:500;">Aktifkan Auto-Restart Terjadwal (AP)</label>
+            </div>
+            <div class="form-group">
+              <label>Interval Auto-Restart (hari sekali)</label>
+              <input type="number" id="editAutoRebootDays" class="form-control mono" min="1" max="365" value="7" />
             </div>
           </div>
           <div class="form-group">
@@ -502,11 +517,11 @@
     </div>
   </div>
 
-  <!-- Reboot Access Point via SSH Modal -->
+  <!-- Reboot Access Point via SSH & Auto-Restart Schedule Modal -->
   <div class="modal-backdrop hidden" id="rebootApModal">
-    <div class="modal-card" style="max-width:500px;">
+    <div class="modal-card" style="max-width:540px;">
       <div class="modal-header">
-        <h5>Reboot Access Point via SSH (UniFi)</h5>
+        <h5>SSH Reboot &amp; Jadwal Auto-Restart AP</h5>
         <button class="icon-close" onclick="closeRebootApModal()"><i data-feather="x"></i></button>
       </div>
       <form onsubmit="submitRebootAp(event)">
@@ -523,17 +538,38 @@
               <input type="password" id="rebootSshPass" class="form-control mono" placeholder="Password SSH" required autocomplete="new-password" />
             </div>
           </div>
-          <div class="form-group" style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
-            <input type="checkbox" id="rebootSaveCreds" checked style="width:16px;height:16px;cursor:pointer;" />
-            <label for="rebootSaveCreds" style="margin:0;cursor:pointer;font-weight:400;font-size:13px;">Simpan skema username &amp; password SSH ke perangkat ini</label>
+
+          <div class="sub-card" style="padding:12px 14px;margin-bottom:12px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">
+              <label for="rebootAutoEnabled" style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;font-weight:600;font-size:13px;">
+                <input type="checkbox" id="rebootAutoEnabled" style="width:16px;height:16px;cursor:pointer;" onchange="toggleAutoRebootDaysInput()" />
+                Aktifkan Auto-Restart Terjadwal (Schedule)
+              </label>
+              <span class="badge badge-neutral" id="rebootSchedBadge">Nonaktif</span>
+            </div>
+            <div class="form-grid-2" style="margin-bottom:0;">
+              <div class="form-group" style="margin-bottom:0;">
+                <label>Restart Otomatis Setiap (Hari Sekali)</label>
+                <input type="number" id="rebootAutoDays" class="form-control mono" min="1" max="365" value="7" />
+              </div>
+              <div class="form-group" style="margin-bottom:0;display:flex;flex-direction:column;justify-content:flex-end;">
+                <div class="text-muted" style="font-size:11.5px;" id="rebootNextInfo">Aktifkan schedule &amp; klik Simpan Permanen agar AP auto-restart sesuai jadwal.</div>
+              </div>
+            </div>
           </div>
-          <div class="code-block" style="font-size:12px;padding:10px 12px;">Perintah SSH yang dijalankan: <strong>reboot</strong> (standar restart UniFi AP)</div>
+
+          <div class="code-block" style="font-size:12px;padding:10px 12px;">Perintah SSH yang dijalankan: <strong>reboot</strong> (standar restart UniFi AP). Klik <strong>Simpan Permanen</strong> agar kredensial &amp; jadwal tersimpan tanpa perlu input ulang.</div>
         </div>
-        <div class="modal-footer">
+        <div class="modal-footer" style="justify-content:space-between;flex-wrap:wrap;gap:8px;">
           <button type="button" class="btn btn-light" onclick="closeRebootApModal()">Batal</button>
-          <button type="submit" class="btn btn-primary" id="btnConfirmRebootAp">
-            <i data-feather="rotate-cw"></i> Reboot AP Sekarang
-          </button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button type="button" class="btn btn-outline-primary" id="btnSaveSshPermanent" onclick="saveRebootApPermanent()">
+              <i data-feather="save"></i> Simpan Permanen
+            </button>
+            <button type="submit" class="btn btn-primary" id="btnConfirmRebootAp">
+              <i data-feather="rotate-cw"></i> Reboot AP Sekarang
+            </button>
+          </div>
         </div>
       </form>
     </div>
@@ -711,6 +747,6 @@
   <!-- Toast Notification -->
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="/assets/js/app.js?v=20261223c"></script>
+  <script src="/assets/js/app.js?v=20261223d"></script>
 </body>
 </html>

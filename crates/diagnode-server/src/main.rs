@@ -200,6 +200,105 @@ async fn main() {
         });
     }
 
+    // Background 60-second Auto-Reboot Scheduler for Access Points with schedule enabled
+    {
+        let sched_db = db.clone();
+        let sched_tx = events_tx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                let now = chrono::Utc::now();
+                let scheduled_aps: Vec<DeviceRecord> = sched_db
+                    .list_devices()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|d| {
+                        d.device_type == diagnode_shared::DeviceType::AccessPoint
+                            && d.auto_reboot_enabled
+                            && d.auto_reboot_interval_days >= 1
+                            && !d.ssh_username.trim().is_empty()
+                            && !d.ssh_password.is_empty()
+                    })
+                    .collect();
+
+                for ap in scheduled_aps {
+                    let due = match ap.last_auto_reboot_at {
+                        Some(last) => {
+                            let elapsed = now - last;
+                            elapsed >= chrono::Duration::days(ap.auto_reboot_interval_days as i64)
+                        }
+                        None => false,
+                    };
+                    if !due {
+                        continue;
+                    }
+                    let ip_str = ap
+                        .last_reported_ip
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&ap.static_ip)
+                        .trim()
+                        .to_string();
+                    if ip_str.parse::<std::net::IpAddr>().is_err() {
+                        continue;
+                    }
+                    let db_c = sched_db.clone();
+                    let tx_c = sched_tx.clone();
+                    let mac_c = ap.mac_address.clone();
+                    let name_c = ap.operator_name.clone();
+                    let user_c = ap.ssh_username.trim().to_string();
+                    let pass_c = ap.ssh_password.clone();
+                    let days = ap.auto_reboot_interval_days;
+                    // Mark timestamp before running to avoid duplicate triggers within the same cycle
+                    let _ = db_c.mark_auto_rebooted(&mac_c);
+                    tokio::spawn(async move {
+                        let ip_clone = ip_str.clone();
+                        let u_clone = user_c.clone();
+                        let p_clone = pass_c.clone();
+                        let res = tokio::task::spawn_blocking(move || {
+                            execute_ssh_reboot(&ip_clone, &u_clone, &p_clone)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("Task error: {e}")));
+                        match res {
+                            Ok(_) => {
+                                let _ = db_c.append_device_log(
+                                    &mac_c,
+                                    "INFO",
+                                    "SSH",
+                                    &format!(
+                                        "Auto-Reboot terjadwal (setiap {} hari) berhasil dikirim ke {} ({})",
+                                        days, name_c, ip_str
+                                    ),
+                                );
+                                let _ = tx_c.send(
+                                    serde_json::json!({
+                                        "type": "device_rebooted",
+                                        "mac": mac_c,
+                                        "scheduled": true
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            Err(err) => {
+                                let _ = db_c.append_device_log(
+                                    &mac_c,
+                                    "ERROR",
+                                    "SSH",
+                                    &format!(
+                                        "Auto-Reboot terjadwal (setiap {} hari) gagal ke {} ({}): {}",
+                                        days, name_c, ip_str, err
+                                    ),
+                                );
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
+
     let api_router = Router::new()
         // Public endpoints
         .route("/health", get(api_health))
@@ -1563,7 +1662,7 @@ async fn api_reboot_device(
         );
     }
 
-    if req.save_credentials {
+    if req.save_credentials || req.auto_reboot_enabled.is_some() || req.auto_reboot_interval_days.is_some() {
         let upd = UpdateDeviceRequest {
             static_ip: None,
             operator_name: None,
@@ -1575,8 +1674,10 @@ async fn api_reboot_device(
             probe_mode: None,
             snmp_community: None,
             device_model: None,
-            ssh_username: Some(ssh_user.clone()),
-            ssh_password: Some(ssh_pass.clone()),
+            ssh_username: if req.save_credentials { Some(ssh_user.clone()) } else { None },
+            ssh_password: if req.save_credentials { Some(ssh_pass.clone()) } else { None },
+            auto_reboot_enabled: req.auto_reboot_enabled,
+            auto_reboot_interval_days: req.auto_reboot_interval_days,
         };
         let _ = state.db.update_device(&device.mac_address, &upd);
     }
@@ -1590,6 +1691,7 @@ async fn api_reboot_device(
 
     match res {
         Ok(out) => {
+            let _ = state.db.mark_auto_rebooted(&device.mac_address);
             let _ = state.db.append_device_log(
                 &device.mac_address,
                 "INFO",

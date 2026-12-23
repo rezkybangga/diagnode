@@ -62,28 +62,33 @@ function toggleTheme() {
   renderCurrentView();
 }
 
-// -------------------- Live DOWN Alert Toast (with Mute Note) --------------------
+// -------------------- Live DOWN Alert Toast (Non-Intrusive, Bottom-Left) --------------------
 function showDownAlertToast(d) {
   const container = document.getElementById('toastContainer');
   if (!container) return;
+  // Batasi maksimal 1 notifikasi DOWN aktif di layar agar tidak menumpuk & mengganggu klik menu
+  container.querySelectorAll('.toast.down-alert').forEach((old) => old.remove());
   const el = document.createElement('div');
   el.className = 'toast down-alert';
+  el.style.paddingRight = '26px';
   el.innerHTML = `
-    <div style="font-weight:600;color:#ff809f;">&#9888; PERANGKAT DOWN: ${esc(d.operator_name)}</div>
-    <div style="font-size:12px;color:#e2e8f0;margin-top:2px;">
-      IP ${esc(d.static_ip)} (${esc(d.department)}) sedang tidak aktif / tidak merespons.
+    <button type="button" class="toast-close-btn" onclick="this.parentElement.remove()" title="Tutup notifikasi">&times;</button>
+    <div style="font-weight:600;color:#ff809f;font-size:12.5px;">&#9888; DOWN: ${esc(d.operator_name)}</div>
+    <div style="font-size:11.5px;color:#e2e8f0;margin-top:2px;">
+      IP ${esc(d.static_ip)} (${esc(d.department)}) tidak merespons.
     </div>
     <button type="button" class="toast-action-btn" onclick="openDownNoteModal('${esc(d.mac_address)}'); this.parentElement.remove();">
       Beri Catatan / Hentikan Notif
     </button>
   `;
   container.appendChild(el);
-  setTimeout(() => el.remove(), 9000);
+  setTimeout(() => el.remove(), 7000);
 }
 
 function checkDownDeviceNotifications(devices) {
   const now = Date.now();
-  // Notifikasi DOWN khusus untuk Access Point, Switch Manage, dan Router yang sudah terdaftar
+  // Jangan tampilkan notif DOWN saat user sedang membuka dropdown menu Aksi atau modal
+  if (document.getElementById('floatingActionMenu')) return;
   const downInfra = devices.filter(
     (d) =>
       isNetworkInfraType(d.device_type) &&
@@ -91,14 +96,12 @@ function checkDownDeviceNotifications(devices) {
       !d.online &&
       !(d.down_mute_note && d.down_mute_note.trim())
   );
-  let shown = 0;
   for (const d of downInfra) {
-    if (shown >= 2) break;
     const lastTs = state.downNotifiedAt[d.mac_address] || 0;
-    if (now - lastTs >= 40000) {
+    if (now - lastTs >= 60000) {
       state.downNotifiedAt[d.mac_address] = now;
       showDownAlertToast(d);
-      shown++;
+      break;
     }
   }
 }
@@ -476,14 +479,41 @@ function updateNavbarUser() {
   const u = state.user;
   if (!u) return;
   saveUserAvatarCache(u.username, u.full_name, u.avatar_url);
-  const avatarEl = document.getElementById('userAvatar');
-  if (avatarEl) avatarEl.innerHTML = renderAvatarInner(u.full_name, u.avatar_url);
+  const avatarBox = document.getElementById('userAvatar');
+  const avatarImg = document.getElementById('userAvatarImg');
+  const avatarTxt = document.getElementById('userAvatarText');
+  const hasPhoto = Boolean(u.avatar_url && u.avatar_url.trim());
+  if (avatarImg && avatarTxt) {
+    if (hasPhoto) {
+      avatarImg.src = u.avatar_url;
+      avatarImg.alt = u.full_name || u.username;
+      avatarImg.classList.remove('hidden');
+      avatarTxt.classList.add('hidden');
+      if (avatarBox) avatarBox.style.background = 'transparent';
+    } else {
+      avatarImg.removeAttribute('src');
+      avatarImg.classList.add('hidden');
+      avatarTxt.textContent = getInitials(u.full_name);
+      avatarTxt.classList.remove('hidden');
+      if (avatarBox) avatarBox.style.background = '';
+    }
+  } else if (avatarBox) {
+    avatarBox.innerHTML = renderAvatarInner(u.full_name, u.avatar_url);
+  }
   const nameEl = document.getElementById('userFullName');
   if (nameEl) nameEl.textContent = u.full_name;
   const roleEl = document.getElementById('userRoleLabel');
   if (roleEl) roleEl.textContent = u.role === 'admin' ? 'Admin' : 'Teknisi';
   // Manajemen User tampil untuk Admin & Teknisi (Teknisi hanya bisa ubah password sendiri)
   document.getElementById('navUsersItem')?.classList.remove('hidden');
+}
+
+function openOwnProfileModal() {
+  if (!state.user?.id) return;
+  if (!state.users.find((x) => x.id === state.user.id)) {
+    state.users.push(state.user);
+  }
+  openEditUserModal(state.user.id);
 }
 
 function loadRememberedLogin() {
@@ -1305,7 +1335,10 @@ function renderAccessPoints(root) {
         : '-';
 
       const triggerLbl = (d.probe_mode || 'ping').toUpperCase().replace('_', '+');
-      const sshReady = d.ssh_username && d.ssh_username.trim() ? '<span class="badge badge-high" style="padding:1px 5px;font-size:10px;margin-left:3px;" title="SSH siap untuk Reboot">SSH OK</span>' : '';
+      const sshReady = d.ssh_username && d.ssh_username.trim() ? '<span class="badge badge-high" style="padding:1px 5px;font-size:10px;margin-left:3px;" title="SSH tersimpan permanen">SSH OK</span>' : '';
+      const schedBadge = d.auto_reboot_enabled
+        ? `<span class="badge badge-medium" style="padding:1px 5px;font-size:10px;margin-left:3px;" title="Auto-Restart aktif setiap ${d.auto_reboot_interval_days || 7} hari">Auto-Reboot ${d.auto_reboot_interval_days || 7}h</span>`
+        : '';
       return `
         <tr>
           <td>
@@ -1319,7 +1352,7 @@ function renderAccessPoints(root) {
           </td>
           <td>
             <div style="font-weight:500;">${vendorModel}</div>
-            <div class="mono text-muted" style="font-size:11px;">FW: ${esc(inf?.firmware_version || '-')} &bull; <span class="badge badge-primary" style="padding:1px 5px;font-size:10px;">${triggerLbl}</span>${sshReady}</div>
+            <div class="mono text-muted" style="font-size:11px;">FW: ${esc(inf?.firmware_version || '-')} &bull; <span class="badge badge-primary" style="padding:1px 5px;font-size:10px;">${triggerLbl}</span>${sshReady}${schedBadge}</div>
           </td>
           <td>
             <div class="mono">${esc(d.mac_address)}</div>
@@ -2975,12 +3008,27 @@ function openEditModal(mac) {
   document.getElementById('editSnmpComm').value = d.snmp_community || 'public';
   document.getElementById('editDeviceModel').value = d.device_model || '';
   document.getElementById('editSshUser').value = d.ssh_username || '';
-  document.getElementById('editSshPass').value = '';
+  document.getElementById('editSshPass').value = d.ssh_password || '';
+  const editAutoEn = document.getElementById('editAutoRebootEnabled');
+  const editAutoDays = document.getElementById('editAutoRebootDays');
+  if (editAutoEn) editAutoEn.checked = Boolean(d.auto_reboot_enabled);
+  if (editAutoDays) editAutoDays.value = d.auto_reboot_interval_days || 7;
   document.getElementById('editNotes').value = d.notes || '';
   document.getElementById('editModal').classList.remove('hidden');
 }
 
-// -------------------- Reboot Access Point via SSH --------------------
+// -------------------- Reboot Access Point via SSH & Auto-Restart Schedule --------------------
+function toggleAutoRebootDaysInput() {
+  const enabled = Boolean(document.getElementById('rebootAutoEnabled')?.checked);
+  const daysEl = document.getElementById('rebootAutoDays');
+  const badgeEl = document.getElementById('rebootSchedBadge');
+  if (daysEl) daysEl.disabled = !enabled;
+  if (badgeEl) {
+    badgeEl.className = enabled ? 'badge badge-high' : 'badge badge-neutral';
+    badgeEl.textContent = enabled ? `Aktif (Tiap ${daysEl?.value || 7} hari)` : 'Nonaktif';
+  }
+}
+
 function openRebootApModal(mac) {
   const d = state.devices.find((x) => x.mac_address === mac);
   if (!d) return;
@@ -2989,7 +3037,25 @@ function openRebootApModal(mac) {
     `Target AP: <strong>${esc(d.operator_name)}</strong> (<span class="mono">${esc(d.static_ip)}</span> &bull; ${esc(d.department)})`;
   document.getElementById('rebootSshUser').value = d.ssh_username || 'ubnt';
   document.getElementById('rebootSshPass').value = d.ssh_password || '';
-  document.getElementById('rebootSaveCreds').checked = true;
+  const enEl = document.getElementById('rebootAutoEnabled');
+  const daysEl = document.getElementById('rebootAutoDays');
+  const nextEl = document.getElementById('rebootNextInfo');
+  if (enEl) enEl.checked = Boolean(d.auto_reboot_enabled);
+  if (daysEl) {
+    daysEl.value = d.auto_reboot_interval_days || 7;
+    daysEl.oninput = toggleAutoRebootDaysInput;
+  }
+  toggleAutoRebootDaysInput();
+  if (nextEl) {
+    if (d.auto_reboot_enabled && d.last_auto_reboot_at) {
+      const nextMs = new Date(d.last_auto_reboot_at).getTime() + (d.auto_reboot_interval_days || 7) * 86400000;
+      nextEl.textContent = `Jadwal berikutnya: ${new Date(nextMs).toLocaleString('id-ID')}`;
+    } else if (d.auto_reboot_enabled) {
+      nextEl.textContent = `Aktif — akan auto-restart setiap ${d.auto_reboot_interval_days || 7} hari.`;
+    } else {
+      nextEl.textContent = 'Aktifkan schedule & klik Simpan Permanen agar AP auto-restart sesuai jadwal.';
+    }
+  }
   document.getElementById('rebootApModal').classList.remove('hidden');
   if (window.feather) feather.replace();
 }
@@ -2998,12 +3064,53 @@ function closeRebootApModal() {
   document.getElementById('rebootApModal').classList.add('hidden');
 }
 
+async function saveRebootApPermanent() {
+  const mac = document.getElementById('rebootApMac').value;
+  const ssh_username = document.getElementById('rebootSshUser').value.trim();
+  const ssh_password = document.getElementById('rebootSshPass').value;
+  const auto_reboot_enabled = Boolean(document.getElementById('rebootAutoEnabled')?.checked);
+  const auto_reboot_interval_days = Math.max(1, Math.min(365, parseInt(document.getElementById('rebootAutoDays')?.value || '7', 10) || 7));
+
+  if (!ssh_username || !ssh_password) {
+    showToast('Username & Password SSH wajib diisi sebelum disimpan permanen.', 'error');
+    return;
+  }
+
+  const btn = document.getElementById('btnSaveSshPermanent');
+  if (btn) btn.disabled = true;
+  try {
+    await fetchJSON(`/api/devices/${encodeURIComponent(mac)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ssh_username,
+        ssh_password,
+        auto_reboot_enabled,
+        auto_reboot_interval_days,
+      }),
+    });
+    showToast(
+      auto_reboot_enabled
+        ? `SSH & Auto-Restart tiap ${auto_reboot_interval_days} hari disimpan permanen!`
+        : 'Username & Password SSH disimpan permanen!',
+      'success'
+    );
+    await refreshAll(true, true);
+    closeRebootApModal();
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function submitRebootAp(e) {
   e.preventDefault();
   const mac = document.getElementById('rebootApMac').value;
   const ssh_username = document.getElementById('rebootSshUser').value.trim();
   const ssh_password = document.getElementById('rebootSshPass').value;
-  const save_credentials = Boolean(document.getElementById('rebootSaveCreds')?.checked);
+  const auto_reboot_enabled = Boolean(document.getElementById('rebootAutoEnabled')?.checked);
+  const auto_reboot_interval_days = Math.max(1, Math.min(365, parseInt(document.getElementById('rebootAutoDays')?.value || '7', 10) || 7));
   const btn = document.getElementById('btnConfirmRebootAp');
   btn.disabled = true;
   try {
@@ -3011,7 +3118,13 @@ async function submitRebootAp(e) {
     const res = await fetchJSON(`/api/devices/${encodeURIComponent(mac)}/reboot`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ssh_username, ssh_password, save_credentials }),
+      body: JSON.stringify({
+        ssh_username,
+        ssh_password,
+        save_credentials: true,
+        auto_reboot_enabled,
+        auto_reboot_interval_days,
+      }),
     });
     closeRebootApModal();
     showToast(res.message || 'Perintah reboot berhasil dikirim!', 'success');
@@ -3607,6 +3720,8 @@ async function submitEditDevice(e) {
     device_model: document.getElementById('editDeviceModel')?.value?.trim() || '',
     ssh_username: document.getElementById('editSshUser')?.value?.trim() || '',
     ssh_password: document.getElementById('editSshPass')?.value || null,
+    auto_reboot_enabled: Boolean(document.getElementById('editAutoRebootEnabled')?.checked),
+    auto_reboot_interval_days: Math.max(1, Math.min(365, parseInt(document.getElementById('editAutoRebootDays')?.value || '7', 10) || 7)),
     notes: document.getElementById('editNotes').value,
   };
   try {
