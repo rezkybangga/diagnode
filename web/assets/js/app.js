@@ -21,6 +21,7 @@ const state = {
   filterDept: 'all',
   filterOnline: 'all',
   agentPlatformTab: 'windows',
+  shieldConfig: { custom_blacklist: [], custom_whitelist: [], builtin_count: 0 },
   charts: {},
   sse: null,
   pollTimer: null,
@@ -259,6 +260,13 @@ function openActionMenu(event, mac) {
            </button>
            <button class="action-menu-item" onclick="closeActionMenu(); openRebootApModal('${esc(mac)}')">
              &#8635; Reboot / Jadwal (SSH)
+           </button>`
+        : ''
+    }
+    ${
+      !isInfra && isAdopted
+        ? `<button class="action-menu-item" onclick="closeActionMenu(); triggerDeviceScan('${esc(mac)}')">
+             &#128737; Scan Virus (Defender)
            </button>`
         : ''
     }
@@ -644,7 +652,7 @@ async function startAuthenticatedSession() {
 }
 
 function isFormViewOrTyping() {
-  if (['sites', 'register', 'network', 'users', 'agent'].includes(state.view)) return true;
+  if (['sites', 'register', 'network', 'users', 'agent', 'shield'].includes(state.view)) return true;
   const active = document.activeElement;
   const content = document.getElementById('appContent');
   if (active && content && content.contains(active)) {
@@ -820,6 +828,7 @@ function renderCurrentView() {
   else if (state.view === 'sites') renderSites(root);
   else if (state.view === 'network') renderNetwork(root);
   else if (state.view === 'logs' || state.view === 'alerts') renderLogs(root);
+  else if (state.view === 'shield') renderShield(root);
   else if (state.view === 'agent') renderAgentGuide(root);
   else if (state.view === 'users') renderUsers(root);
 
@@ -2138,6 +2147,50 @@ function renderHardwareDiagnosticsGrid(t, deviceType) {
       `;
     })()}
 
+    <!-- Full-Width Security & DiagNode Shield Card -->
+    ${(() => {
+      const sec = t.security_diag;
+      const dev = state.devices.find((x) => x.mac_address === t.mac_address);
+      const adPolicy = Boolean(dev?.shield_adblock);
+      const defPolicy = Boolean(dev?.shield_defender_guard);
+      return `
+        <div class="card">
+          <div class="card-body">
+            <div class="card-header-flex">
+              <span class="card-title"><i data-feather="shield"></i> Keamanan &amp; DiagNode Shield (Anti-Iklan &amp; Anti-Virus)</span>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button class="btn ${adPolicy ? 'btn-success' : 'btn-light'} btn-sm" onclick="toggleDeviceShield('${esc(t.mac_address)}', 'adblock', ${!adPolicy})">
+                  ${adPolicy ? '&#10003; Ad-Blocker ON' : 'Ad-Blocker OFF'}
+                </button>
+                <button class="btn ${defPolicy ? 'btn-primary' : 'btn-light'} btn-sm" onclick="toggleDeviceShield('${esc(t.mac_address)}', 'defender', ${!defPolicy})">
+                  ${defPolicy ? '&#10003; Defender Guard ON' : 'Defender Guard OFF'}
+                </button>
+                <button class="btn btn-outline-primary btn-sm" onclick="triggerDeviceScan('${esc(t.mac_address)}')">
+                  Scan Virus Sekarang
+                </button>
+              </div>
+            </div>
+            ${
+              sec
+                ? `<div class="grid-2" style="margin-bottom:0;">
+                     <div class="spec-list">
+                       <div class="spec-row"><span class="spec-key">Ad &amp; Malware Blocker (Hosts)</span><span class="spec-val">${sec.adblock_active ? `<span class="badge badge-high">Aktif (${sec.adblock_rules_count} domain diblokir)</span>` : '<span class="badge badge-neutral">Nonaktif</span>'}</span></div>
+                       <div class="spec-row"><span class="spec-key">Windows Defender Real-Time</span><span class="spec-val">${sec.realtime_protection ? '<span class="badge badge-high">Aktif (ON)</span>' : '<span class="badge badge-emergency">Mati / Tidak Terdeteksi</span>'}</span></div>
+                       <div class="spec-row"><span class="spec-key">Firewall OS</span><span class="spec-val">${sec.firewall_enabled ? '<span class="badge badge-high">Aktif (ON)</span>' : '<span class="badge badge-emergency">Nonaktif</span>'}</span></div>
+                     </div>
+                     <div class="spec-list">
+                       <div class="spec-row"><span class="spec-key">Versi Definisi Antivirus</span><span class="spec-val mono">${esc(sec.signature_version || '-')}</span></div>
+                       <div class="spec-row"><span class="spec-key">Ancaman (7 Hari Terakhir)</span><span class="spec-val">${sec.threats_detected > 0 ? `<span class="badge badge-emergency">${sec.threats_detected} Ancaman</span>` : '<span class="badge badge-high">0 (Bersih)</span>'}</span></div>
+                       <div class="spec-row"><span class="spec-key">Ringkasan</span><span class="spec-val">${esc(sec.detail)}</span></div>
+                     </div>
+                   </div>`
+                : `<p class="text-muted" style="margin-top:6px;">Belum ada laporan keamanan dari Agent. Pastikan PC Client menggunakan versi <code>diagnode-agent</code> terbaru.</p>`
+            }
+          </div>
+        </div>
+      `;
+    })()}
+
     <!-- Full-Width Multi-Storage & Active Partitions Card -->
     <div class="card">
       <div class="card-body">
@@ -2635,6 +2688,275 @@ async function renderLogs(root) {
     </div>
   `;
   if (window.feather) feather.replace();
+}
+
+// -------------------- View: DiagNode Shield (Anti-Iklan & Anti-Virus Guard) --------------------
+async function renderShield(root) {
+  try {
+    state.shieldConfig = await fetchJSON('/api/shield/config');
+  } catch (_) {}
+
+  const cfg = state.shieldConfig || { custom_blacklist: [], custom_whitelist: [], builtin_count: 0 };
+  const pcs = state.devices.filter((d) => d.device_type === 'pc' || d.device_type === 'laptop');
+  const adActiveCnt = pcs.filter((d) => d.shield_adblock).length;
+  const defActiveCnt = pcs.filter((d) => d.shield_defender_guard).length;
+  const threatCnt = pcs.reduce((acc, d) => acc + (d.latest_telemetry?.security_diag?.threats_detected || 0), 0);
+  const totalBlockedDomains = (cfg.builtin_count || 0) + (cfg.custom_blacklist?.length || 0);
+
+  const rows = pcs
+    .map((d) => {
+      const sec = d.latest_telemetry?.security_diag;
+      const adOn = Boolean(d.shield_adblock);
+      const defOn = Boolean(d.shield_defender_guard);
+      const rtpBadge = sec
+        ? sec.realtime_protection
+          ? '<span class="badge badge-high">Defender ON</span>'
+          : '<span class="badge badge-emergency">Defender OFF</span>'
+        : '<span class="badge badge-neutral">Menunggu Agent</span>';
+      const fwBadge = sec
+        ? sec.firewall_enabled
+          ? '<span class="badge badge-high">FW ON</span>'
+          : '<span class="badge badge-emergency">FW OFF</span>'
+        : '';
+      const threatsBadge = sec
+        ? sec.threats_detected > 0
+          ? `<span class="badge badge-emergency">${sec.threats_detected} Ancaman</span>`
+          : '<span class="badge badge-high">0 (Bersih)</span>'
+        : '-';
+      const hostsStatus = sec?.adblock_active
+        ? `<div class="text-muted" style="font-size:11px;margin-top:2px;">Terpasang: ${sec.adblock_rules_count} domain</div>`
+        : '';
+
+      return `
+        <tr>
+          <td>
+            ${powerStatusBadge(d.online)}
+            <div class="text-muted" style="font-size:11px;margin-top:3px;">${esc(d.static_ip)}</div>
+          </td>
+          <td>
+            <div style="font-weight:500;">${esc(d.operator_name)}</div>
+            <div class="text-muted" style="font-size:12px;">${esc(d.department)} &bull; ${esc(d.location)}</div>
+          </td>
+          <td>
+            <button type="button" class="btn ${adOn ? 'btn-success' : 'btn-light'} btn-sm" onclick="toggleDeviceShield('${esc(d.mac_address)}', 'adblock', ${!adOn})">
+              ${adOn ? '&#10003; Aktif' : 'Nonaktif'}
+            </button>
+            ${hostsStatus}
+          </td>
+          <td>
+            <button type="button" class="btn ${defOn ? 'btn-primary' : 'btn-light'} btn-sm" onclick="toggleDeviceShield('${esc(d.mac_address)}', 'defender', ${!defOn})">
+              ${defOn ? '&#10003; Guard ON' : 'Guard OFF'}
+            </button>
+          </td>
+          <td>${rtpBadge} ${fwBadge}</td>
+          <td>${threatsBadge}</td>
+          <td>
+            <button type="button" class="btn btn-outline-primary btn-sm" onclick="triggerDeviceScan('${esc(d.mac_address)}')" ${d.pending_scan ? 'disabled' : ''}>
+              ${d.pending_scan ? 'Menunggu Agent...' : 'Scan Virus'}
+            </button>
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h3 class="page-title">DiagNode Shield — Anti-Iklan &amp; Anti-Virus Guard</h3>
+        <p class="page-subtitle">Bentengi seluruh PC &amp; Laptop dari iklan berbahaya, malware/phishing domain, serta kunci proteksi Windows Defender &amp; Firewall via Agent</p>
+      </div>
+      ${
+        isAdmin()
+          ? `<div class="header-actions">
+               <button class="btn btn-success btn-sm" onclick="applyShieldAll(true, true)">
+                 <i data-feather="shield"></i> Aktifkan Semua PC
+               </button>
+               <button class="btn btn-light btn-sm" onclick="applyShieldAll(false, false)">
+                 Nonaktifkan Semua
+               </button>
+             </div>`
+          : ''
+      }
+    </div>
+
+    <div class="grid-4">
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex" style="margin-bottom:8px;">
+            <span class="card-title">Ad-Blocker Aktif</span>
+            <div class="kpi-icon-box success"><i data-feather="shield"></i></div>
+          </div>
+          <div class="kpi-value">${adActiveCnt} / ${pcs.length}</div>
+          <div class="kpi-meta">PC/Laptop terproteksi blokir iklan</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex" style="margin-bottom:8px;">
+            <span class="card-title">Defender Guard Aktif</span>
+            <div class="kpi-icon-box primary"><i data-feather="lock"></i></div>
+          </div>
+          <div class="kpi-value">${defActiveCnt} / ${pcs.length}</div>
+          <div class="kpi-meta">Auto-enforce Defender &amp; Firewall</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex" style="margin-bottom:8px;">
+            <span class="card-title">Domain Diblokir</span>
+            <div class="kpi-icon-box warning"><i data-feather="slash"></i></div>
+          </div>
+          <div class="kpi-value">${totalBlockedDomains}</div>
+          <div class="kpi-meta">${cfg.builtin_count || 0} bawaan + ${cfg.custom_blacklist?.length || 0} custom</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-body">
+          <div class="card-header-flex" style="margin-bottom:8px;">
+            <span class="card-title">Ancaman Terdeteksi</span>
+            <div class="kpi-icon-box danger"><i data-feather="alert-triangle"></i></div>
+          </div>
+          <div class="kpi-value" style="color:${threatCnt > 0 ? 'var(--danger)' : 'var(--success)'};">${threatCnt}</div>
+          <div class="kpi-meta">Temuan Defender 7 hari terakhir</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-body">
+        <div class="card-header-flex">
+          <span class="card-title"><i data-feather="monitor"></i> Kontrol Proteksi per PC &amp; Laptop (${pcs.length} Unit)</span>
+          <span class="text-muted" style="font-size:12px;">Perubahan diterapkan otomatis oleh Agent dalam ~15 detik</span>
+        </div>
+        <div class="table-responsive">
+          <table class="noble-table">
+            <thead>
+              <tr>
+                <th>Status</th>
+                <th>Operator / Site</th>
+                <th>Ad &amp; Malware Blocker</th>
+                <th>Defender Guard</th>
+                <th>Status OS Security</th>
+                <th>Ancaman</th>
+                <th>Remote Scan</th>
+              </tr>
+            </thead>
+            <tbody>${rows || '<tr><td colspan="7" class="text-muted" style="text-align:center;padding:24px;">Belum ada PC/Laptop terdaftar.</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    ${
+      isAdmin()
+        ? `<div class="card">
+             <div class="card-body">
+               <div class="card-title" style="margin-bottom:12px;"><i data-feather="list"></i> Daftar Domain Custom Blacklist &amp; Whitelist Global</div>
+               <form onsubmit="submitShieldConfig(event)">
+                 <div class="grid-2">
+                   <div class="form-group">
+                     <label>Custom Blacklist (1 domain per baris — blokir iklan/situs berbahaya tambahan)</label>
+                     <textarea id="shieldBlacklistInput" class="form-control mono" rows="5" placeholder="contoh-iklan.com&#10;situs-judol.net">${esc((cfg.custom_blacklist || []).join('\n'))}</textarea>
+                   </div>
+                   <div class="form-group">
+                     <label>Whitelist (1 domain per baris — dijamin tidak akan pernah diblokir)</label>
+                     <textarea id="shieldWhitelistInput" class="form-control mono" rows="5" placeholder="kampus.ac.id&#10;siakad.instansi.go.id">${esc((cfg.custom_whitelist || []).join('\n'))}</textarea>
+                   </div>
+                 </div>
+                 <button type="submit" class="btn btn-primary btn-sm">
+                   <i data-feather="save"></i> Simpan Daftar Blacklist &amp; Whitelist
+                 </button>
+               </form>
+             </div>
+           </div>`
+        : ''
+    }
+  `;
+  if (window.feather) feather.replace();
+}
+
+async function toggleDeviceShield(mac, kind, newVal) {
+  const payload =
+    kind === 'adblock'
+      ? { shield_adblock: newVal }
+      : { shield_defender_guard: newVal };
+  try {
+    await fetchJSON(`/api/devices/${encodeURIComponent(mac)}/shield`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    showToast(
+      `${kind === 'adblock' ? 'Ad-Blocker' : 'Defender Guard'} ${newVal ? 'diaktifkan' : 'dinonaktifkan'} (diterapkan Agent ~15 dtk).`,
+      'success'
+    );
+    await refreshAll(true, true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function applyShieldAll(adblock, defenderGuard) {
+  if (
+    !confirm(
+      adblock
+        ? 'Aktifkan Ad-Blocker & Defender Guard di SEMUA PC & Laptop?'
+        : 'Nonaktifkan Ad-Blocker & Defender Guard di SEMUA PC & Laptop?'
+    )
+  ) {
+    return;
+  }
+  try {
+    const res = await fetchJSON('/api/shield/apply-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        shield_adblock: adblock,
+        shield_defender_guard: defenderGuard,
+      }),
+    });
+    showToast(`Kebijakan Shield diperbarui untuk ${res.updated} PC/Laptop!`, 'success');
+    await refreshAll(true, true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function triggerDeviceScan(mac) {
+  try {
+    await fetchJSON(`/api/devices/${encodeURIComponent(mac)}/scan`, { method: 'POST' });
+    showToast('Perintah Remote Quick Scan (Windows Defender) dijadwalkan ke Agent!', 'success');
+    await refreshAll(true, true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function submitShieldConfig(e) {
+  e.preventDefault();
+  const bl = (document.getElementById('shieldBlacklistInput')?.value || '')
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const wl = (document.getElementById('shieldWhitelistInput')?.value || '')
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  try {
+    state.shieldConfig = await fetchJSON('/api/shield/config', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ custom_blacklist: bl, custom_whitelist: wl }),
+    });
+    showToast('Konfigurasi Blacklist & Whitelist DiagNode Shield tersimpan!', 'success');
+    renderCurrentView();
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
 }
 
 // -------------------- View: Agent Guide (Windows, Linux & Docker) --------------------

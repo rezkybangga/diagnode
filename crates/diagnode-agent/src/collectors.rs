@@ -1,8 +1,8 @@
 use chrono::Utc;
 use diagnode_shared::{
-    normalize_mac, BatteryDiag, CpuDiag, CpuSpec, GpuDiag, GpuSpec, HardwareSpecs, MemoryDiag,
-    MemorySpec, MoboDiag, MotherboardSpec, NetworkDiag, PartitionDiag, PowerDiag, RamModule,
-    StorageDiag, StorageSpec, TelemetryPayload,
+    normalize_mac, AgentShieldInstructions, BatteryDiag, CpuDiag, CpuSpec, GpuDiag, GpuSpec,
+    HardwareSpecs, MemoryDiag, MemorySpec, MoboDiag, MotherboardSpec, NetworkDiag, PartitionDiag,
+    PowerDiag, RamModule, SecurityDiag, StorageDiag, StorageSpec, TelemetryPayload,
 };
 use serde_json::Value;
 use std::process::Command;
@@ -973,6 +973,7 @@ pub fn collect_full_telemetry(
     let battery_diag = collect_battery();
     let (power_diag, mobo_spec, mobo_diag) = collect_power_and_mobo();
     let network_diag = Some(collect_network_diag());
+    let security_diag = Some(collect_security_diag());
 
     let specs = HardwareSpecs {
         hostname: System::host_name().unwrap_or_else(|| "UNKNOWN-HOST".to_string()),
@@ -1032,5 +1033,215 @@ pub fn collect_full_telemetry(
         mobo_diag,
         network_diag,
         infra_diag: None,
+        security_diag,
+    }
+}
+
+const SHIELD_BEGIN: &str = "# === BEGIN DIAGNODE SHIELD ===";
+const SHIELD_END: &str = "# === END DIAGNODE SHIELD ===";
+
+fn hosts_file_path() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        "C:\\Windows\\System32\\drivers\\etc\\hosts"
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        "/etc/hosts"
+    }
+}
+
+fn read_shield_hosts_count() -> (bool, u32) {
+    let Ok(content) = std::fs::read_to_string(hosts_file_path()) else {
+        return (false, 0);
+    };
+    let Some(start) = content.find(SHIELD_BEGIN) else {
+        return (false, 0);
+    };
+    let rest = &content[start..];
+    let end = rest.find(SHIELD_END).unwrap_or(rest.len());
+    let section = &rest[..end];
+    let count = section
+        .lines()
+        .filter(|l| l.trim_start().starts_with("0.0.0.0 "))
+        .count() as u32;
+    (count > 0, count)
+}
+
+pub fn collect_security_diag() -> SecurityDiag {
+    let (adblock_active, adblock_rules_count) = read_shield_hosts_count();
+
+    #[cfg(target_os = "windows")]
+    {
+        let sec = run_ps_json(
+            "$mp = Get-MpComputerStatus -ErrorAction SilentlyContinue; \
+             $fw = Get-NetFirewallProfile -ErrorAction SilentlyContinue; \
+             $th = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -gt (Get-Date).AddDays(-7) }); \
+             [PSCustomObject]@{ \
+               av = [bool]($mp.AntivirusEnabled); \
+               rtp = [bool]($mp.RealTimeProtectionEnabled); \
+               sig = [string]($mp.AntivirusSignatureVersion); \
+               fw = [bool](($fw | Where-Object { $_.Enabled -eq $true }).Count -gt 0); \
+               threats = $th.Count \
+             } | ConvertTo-Json -Compress",
+        );
+
+        let defender_enabled = sec.as_ref().and_then(|v| v.get("av")).and_then(Value::as_bool).unwrap_or(false);
+        let realtime_protection = sec.as_ref().and_then(|v| v.get("rtp")).and_then(Value::as_bool).unwrap_or(false);
+        let firewall_enabled = sec.as_ref().and_then(|v| v.get("fw")).and_then(Value::as_bool).unwrap_or(false);
+        let signature_version = sec
+            .as_ref()
+            .and_then(|v| v.get("sig"))
+            .and_then(Value::as_str)
+            .unwrap_or("-")
+            .trim()
+            .to_string();
+        let threats_detected = sec.as_ref().and_then(|v| v.get("threats")).and_then(Value::as_u64).unwrap_or(0) as u32;
+
+        let last_scan_status = if threats_detected > 0 {
+            format!("Terdeteksi {} ancaman (7 hari terakhir)", threats_detected)
+        } else if defender_enabled {
+            "Bersih (0 ancaman)".to_string()
+        } else {
+            "Defender tidak aktif".to_string()
+        };
+
+        let detail = format!(
+            "Ad-Blocker: {} ({} domain) | Defender RTP: {} | Firewall: {} | Ancaman: {}",
+            if adblock_active { "AKTIF" } else { "NONAKTIF" },
+            adblock_rules_count,
+            if realtime_protection { "ON" } else { "OFF" },
+            if firewall_enabled { "ON" } else { "OFF" },
+            threats_detected
+        );
+
+        SecurityDiag {
+            adblock_active,
+            adblock_rules_count,
+            defender_enabled,
+            realtime_protection,
+            firewall_enabled,
+            signature_version,
+            threats_detected,
+            last_scan_status,
+            detail,
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let fw_active = Command::new("ufw")
+            .arg("status")
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("status: active"))
+            .unwrap_or(false);
+
+        let detail = format!(
+            "Ad-Blocker: {} ({} domain) | Linux Firewall (UFW): {}",
+            if adblock_active { "AKTIF" } else { "NONAKTIF" },
+            adblock_rules_count,
+            if fw_active { "ON" } else { "OFF" }
+        );
+
+        SecurityDiag {
+            adblock_active,
+            adblock_rules_count,
+            defender_enabled: false,
+            realtime_protection: false,
+            firewall_enabled: fw_active,
+            signature_version: "Linux Host".to_string(),
+            threats_detected: 0,
+            last_scan_status: "Linux Server".to_string(),
+            detail,
+        }
+    }
+}
+
+fn strip_shield_section(content: &str) -> String {
+    if let Some(start) = content.find(SHIELD_BEGIN) {
+        let before = content[..start].trim_end();
+        let after = if let Some(end_rel) = content[start..].find(SHIELD_END) {
+            let after_end = start + end_rel + SHIELD_END.len();
+            content[after_end..].trim_start_matches(['\r', '\n'])
+        } else {
+            ""
+        };
+        if after.is_empty() {
+            format!("{before}\n")
+        } else {
+            format!("{before}\n{after}")
+        }
+    } else {
+        content.to_string()
+    }
+}
+
+pub fn apply_shield_instructions(shield: &AgentShieldInstructions) {
+    // 1. Managed Ad & Malware Blocker via OS hosts file
+    if let Ok(current) = std::fs::read_to_string(hosts_file_path()) {
+        let base = strip_shield_section(&current);
+        let desired = if shield.adblock_enabled && !shield.blocked_domains.is_empty() {
+            let mut block = String::new();
+            block.push_str(base.trim_end());
+            block.push_str("\n\n");
+            block.push_str(SHIELD_BEGIN);
+            block.push('\n');
+            for dom in &shield.blocked_domains {
+                let d = dom.trim();
+                if !d.is_empty() {
+                    block.push_str(&format!("0.0.0.0 {d}\n"));
+                }
+            }
+            block.push_str(SHIELD_END);
+            block.push('\n');
+            block
+        } else {
+            base
+        };
+
+        if desired != current {
+            if std::fs::write(hosts_file_path(), desired).is_ok() {
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = Command::new("ipconfig").arg("/flushdns").output();
+                }
+            }
+        }
+    }
+
+    // 2. Windows Defender Real-Time Protection & Firewall Guard
+    #[cfg(target_os = "windows")]
+    if shield.defender_guard {
+        let _ = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                "$mp = Get-MpComputerStatus -ErrorAction SilentlyContinue; \
+                 if ($mp -and -not $mp.RealTimeProtectionEnabled) { Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction SilentlyContinue }; \
+                 $fwOff = @(Get-NetFirewallProfile -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq $false }); \
+                 if ($fwOff.Count -gt 0) { Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True -ErrorAction SilentlyContinue }",
+            ])
+            .output();
+    }
+
+    // 3. Remote Quick Scan (runs in background thread so heartbeat loop is never blocked)
+    #[cfg(target_os = "windows")]
+    if shield.trigger_quick_scan {
+        std::thread::spawn(|| {
+            let _ = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    "Start-MpScan -ScanType QuickScan -ErrorAction SilentlyContinue",
+                ])
+                .output();
+        });
     }
 }

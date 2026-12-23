@@ -15,9 +15,10 @@ use axum::{
 use db::Database;
 use diagnode_shared::{
     AdoptDeviceRequest, BulkAdoptRequest, CreateNetworkConfigRequest, CreateSiteGroupRequest,
-    CreateUserRequest, DeviceRecord, DownMuteNoteRequest, LoginRequest, PingResult,
-    RebootDeviceRequest, RegisterDeviceRequest, ScanNetworkRequest, ScannedHost, TelemetryPayload,
-    UpdateDeviceRequest, UpdateUserRequest, UserInfo, UserRole,
+    CreateUserRequest, DeviceRecord, DeviceShieldRequest, DownMuteNoteRequest, LoginRequest,
+    PingResult, RebootDeviceRequest, RegisterDeviceRequest, ScanNetworkRequest, ScannedHost,
+    TelemetryPayload, UpdateDeviceRequest, UpdateShieldConfigRequest, UpdateUserRequest, UserInfo,
+    UserRole,
 };
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
@@ -339,7 +340,11 @@ async fn main() {
         .route("/devices/:mac/down-note", post(api_set_down_note))
         .route("/devices/:mac/probe", post(api_probe_infra_device))
         .route("/devices/:mac/reboot", post(api_reboot_device))
+        .route("/devices/:mac/shield", post(api_set_device_shield))
+        .route("/devices/:mac/scan", post(api_request_device_scan))
         .route("/devices/:mac/simulate", post(api_simulate_device))
+        .route("/shield/config", get(api_get_shield_config).put(api_update_shield_config))
+        .route("/shield/apply-all", post(api_shield_apply_all))
         .route("/sites", get(api_list_sites).post(api_add_site))
         .route("/sites/:id", delete(api_delete_site))
         .route("/networks", get(api_list_networks).post(api_add_network))
@@ -579,6 +584,11 @@ uninstall_clean() {{
 
   rm -rf "$INSTALL_DIR" /usr/local/bin/diagnode-agent /etc/diagnode /var/log/diagnode*
 
+  # Bersihkan blok DiagNode Shield dari /etc/hosts jika ada
+  if [ -f /etc/hosts ] && grep -q "BEGIN DIAGNODE SHIELD" /etc/hosts; then
+    sed -i '/# === BEGIN DIAGNODE SHIELD ===/,/# === END DIAGNODE SHIELD ===/d' /etc/hosts 2>/dev/null || true
+  fi
+
   echo "  [VERIFIKASI BERSIH]"
   echo "  - Systemd Service : $([ -f "$SERVICE_FILE" ] && echo "MASIH ADA" || echo "HILANG / BERSIH")"
   echo "  - Proses Aktif    : $(pgrep -f diagnode-agent >/dev/null 2>&1 && echo "MASIH ADA" || echo "HILANG / BERSIH")"
@@ -802,9 +812,20 @@ function Uninstall-DiagNodeAgent {{
         }}
     }}
 
-    # 5. Bersihkan Registry Run / Startup shortcut jika ada
+    # 5. Bersihkan Registry Run / Startup shortcut & blok DiagNode Shield di hosts jika ada
     Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name $TaskName -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run" -Name $TaskName -ErrorAction SilentlyContinue
+    try {{
+        $hostsFile = "$env:SystemRoot\System32\drivers\etc\hosts"
+        if (Test-Path $hostsFile) {{
+            $rawHosts = Get-Content -Path $hostsFile -Raw -ErrorAction SilentlyContinue
+            if ($rawHosts -and $rawHosts -match "BEGIN DIAGNODE SHIELD") {{
+                $cleaned = [regex]::Replace($rawHosts, "(?s)\r?\n?# === BEGIN DIAGNODE SHIELD ===.*?# === END DIAGNODE SHIELD ===\r?\n?", "")
+                Set-Content -Path $hostsFile -Value $cleaned -Encoding ASCII -Force -ErrorAction SilentlyContinue
+                cmd /c "ipconfig /flushdns >nul 2>&1"
+            }}
+        }}
+    }} catch {{}}
 
     # 6. Verifikasi hasil uninstall
     $taskLeft = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -1495,6 +1516,7 @@ async fn api_ingest_telemetry(
 ) -> Response {
     match state.db.ingest_telemetry(payload) {
         Ok((device, health)) => {
+            let shield = state.db.build_and_consume_agent_shield(&device.mac_address);
             let _ = state.events_tx.send(
                 serde_json::json!({
                     "type": "telemetry",
@@ -1510,11 +1532,81 @@ async fn api_ingest_telemetry(
                 "expected_static_ip": device.static_ip,
                 "ip_mismatch": device.ip_mismatch,
                 "in_allowed_subnet": device.in_allowed_subnet,
-                "overall_health": health
+                "overall_health": health,
+                "shield": shield
             }))
             .into_response()
         }
         Err(msg) => err_response(StatusCode::FORBIDDEN, msg),
+    }
+}
+
+// -------------------- DiagNode Shield Handlers --------------------
+
+async fn api_get_shield_config(State(state): State<AppState>, _auth: AuthUser) -> Response {
+    match state.db.get_shield_config() {
+        Ok(cfg) => Json(cfg).into_response(),
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn api_update_shield_config(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Json(req): Json<UpdateShieldConfigRequest>,
+) -> Response {
+    match state.db.update_shield_config(&req) {
+        Ok(cfg) => Json(cfg).into_response(),
+        Err(msg) => err_response(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_set_device_shield(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Path(mac): Path<String>,
+    Json(req): Json<DeviceShieldRequest>,
+) -> Response {
+    match state.db.set_device_shield(&mac, &req) {
+        Ok(device) => {
+            let _ = state.events_tx.send(
+                serde_json::json!({ "type": "shield_updated", "mac": device.mac_address }).to_string(),
+            );
+            Json(device).into_response()
+        }
+        Err(msg) => err_response(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_shield_apply_all(
+    State(state): State<AppState>,
+    _admin: AdminUser,
+    Json(req): Json<DeviceShieldRequest>,
+) -> Response {
+    match state.db.apply_shield_all_pcs(&req) {
+        Ok(count) => {
+            let _ = state.events_tx.send(
+                serde_json::json!({ "type": "shield_mass_updated", "count": count }).to_string(),
+            );
+            Json(serde_json::json!({ "updated": count })).into_response()
+        }
+        Err(msg) => err_response(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_request_device_scan(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Path(mac): Path<String>,
+) -> Response {
+    match state.db.request_device_scan(&mac) {
+        Ok(device) => {
+            let _ = state.events_tx.send(
+                serde_json::json!({ "type": "scan_requested", "mac": device.mac_address }).to_string(),
+            );
+            Json(device).into_response()
+        }
+        Err(msg) => err_response(StatusCode::BAD_REQUEST, msg),
     }
 }
 

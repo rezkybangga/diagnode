@@ -479,6 +479,7 @@ pub fn build_infra_telemetry(
             voltage_v: voltage,
             detail,
         }),
+        security_diag: None,
     }
 }
 
@@ -697,6 +698,7 @@ fn build_profile_payload(
                 detail: "Driver mendukung WiFi 6E (802.11ax) 160MHz, link aktif 1201 Mbps (sinyal 92%).".to_string(),
             }),
             infra_diag: None,
+            security_diag: None,
         },
         "medium_pc" => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -927,6 +929,7 @@ fn build_profile_payload(
                 detail: "PERHATIAN: Driver & NIC mendukung Gigabit (1 Gbps), tetapi link aktif hanya 100 Mbps. Cek kabel LAN (Cat5e/Cat6) atau port switch.".to_string(),
             }),
             infra_diag: None,
+            security_diag: None,
         },
         "medium_laptop" => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -1108,6 +1111,7 @@ fn build_profile_payload(
                 detail: "Terhubung via WiFi 5 (802.11ac) 5 GHz pada kecepatan 433 Mbps (sinyal 74%).".to_string(),
             }),
             infra_diag: None,
+            security_diag: None,
         },
         "low_pc" => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -1323,6 +1327,7 @@ fn build_profile_payload(
                 detail: "Koneksi LAN optimal 1 Gbps (Gigabit) — driver & hardware Gigabit aktif penuh.".to_string(),
             }),
             infra_diag: None,
+            security_diag: None,
         },
         "emergency_pc" => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -1506,6 +1511,7 @@ fn build_profile_payload(
                 detail: "NIC/Driver hanya mendukung Fast Ethernet 100 Mbps (belum mendukung Gigabit 1 Gbps).".to_string(),
             }),
             infra_diag: None,
+            security_diag: None,
         },
         _ => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -1790,6 +1796,7 @@ fn build_profile_payload(
                 detail: "Koneksi LAN optimal 1 Gbps (Gigabit) — driver Intel I225-V mendukung hingga 2.5 Gbps.".to_string(),
             }),
             infra_diag: None,
+            security_diag: None,
         },
     }
 }

@@ -493,6 +493,48 @@ pub struct InfraDiag {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SecurityDiag {
+    pub adblock_active: bool,
+    pub adblock_rules_count: u32,
+    pub defender_enabled: bool,
+    pub realtime_protection: bool,
+    pub firewall_enabled: bool,
+    pub signature_version: String,
+    pub threats_detected: u32,
+    pub last_scan_status: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ShieldConfig {
+    pub custom_blacklist: Vec<String>,
+    pub custom_whitelist: Vec<String>,
+    pub builtin_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateShieldConfigRequest {
+    #[serde(default)]
+    pub custom_blacklist: Vec<String>,
+    #[serde(default)]
+    pub custom_whitelist: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeviceShieldRequest {
+    pub shield_adblock: Option<bool>,
+    pub shield_defender_guard: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentShieldInstructions {
+    pub adblock_enabled: bool,
+    pub defender_guard: bool,
+    pub trigger_quick_scan: bool,
+    pub blocked_domains: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryPayload {
     pub mac_address: String,
@@ -513,6 +555,8 @@ pub struct TelemetryPayload {
     pub network_diag: Option<NetworkDiag>,
     #[serde(default)]
     pub infra_diag: Option<InfraDiag>,
+    #[serde(default)]
+    pub security_diag: Option<SecurityDiag>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -547,6 +591,12 @@ pub struct DeviceRecord {
     pub auto_reboot_time: String,
     #[serde(default)]
     pub last_auto_reboot_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub shield_adblock: bool,
+    #[serde(default)]
+    pub shield_defender_guard: bool,
+    #[serde(default)]
+    pub pending_scan: bool,
     #[serde(default)]
     pub down_mute_note: String,
     #[serde(default = "default_true")]

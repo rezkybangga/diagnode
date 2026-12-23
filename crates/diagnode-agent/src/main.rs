@@ -86,6 +86,11 @@ async fn main() {
                         .and_then(|s| s.as_str())
                         .unwrap_or("-");
                     info!("Telemetry diterima server! Skor Kesehatan: {}% ({})", score, label);
+                    if let Some(shield_val) = body.get("shield") {
+                        if let Ok(shield_cfg) = serde_json::from_value::<diagnode_shared::AgentShieldInstructions>(shield_val.clone()) {
+                            collectors::apply_shield_instructions(&shield_cfg);
+                        }
+                    }
                 }
                 Ok(resp) => {
                     let status = resp.status();

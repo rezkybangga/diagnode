@@ -4,11 +4,13 @@ use argon2::{
 };
 use chrono::{DateTime, Duration, Utc};
 use diagnode_shared::{
-    evaluate_overall_health, ip_in_cidr, normalize_mac, AdoptDeviceRequest, BulkAdoptRequest,
-    CreateNetworkConfigRequest, CreateSiteGroupRequest, CreateUserRequest, DashboardStats,
-    DeviceLogEntry, DeviceRecord, DeviceType, GlobalLogEntry, HealthCategory, LoginResponse,
-    NetworkConfig, OverallHealthSummary, RegisterDeviceRequest, SiteGroup, TelemetryHistoryPoint,
-    TelemetryPayload, UpdateDeviceRequest, UpdateUserRequest, UserInfo, UserRole,
+    evaluate_overall_health, ip_in_cidr, normalize_mac, AdoptDeviceRequest,
+    AgentShieldInstructions, BulkAdoptRequest, CreateNetworkConfigRequest, CreateSiteGroupRequest,
+    CreateUserRequest, DashboardStats, DeviceLogEntry, DeviceRecord, DeviceShieldRequest,
+    DeviceType, GlobalLogEntry, HealthCategory, LoginResponse, NetworkConfig,
+    OverallHealthSummary, RegisterDeviceRequest, ShieldConfig, SiteGroup, TelemetryHistoryPoint,
+    TelemetryPayload, UpdateDeviceRequest, UpdateShieldConfigRequest, UpdateUserRequest, UserInfo,
+    UserRole,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::sync::{Arc, Mutex};
@@ -115,6 +117,13 @@ impl Database {
                 mac_address TEXT PRIMARY KEY,
                 forgotten_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS shield_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                custom_blacklist TEXT NOT NULL DEFAULT '',
+                custom_whitelist TEXT NOT NULL DEFAULT ''
+            );
+            INSERT OR IGNORE INTO shield_config (id, custom_blacklist, custom_whitelist) VALUES (1, '', '');
             ",
         )?;
 
@@ -165,6 +174,18 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE devices ADD COLUMN status_changed_at TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN shield_adblock INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN shield_defender_guard INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN pending_scan INTEGER NOT NULL DEFAULT 0",
             [],
         );
         let _ = conn.execute(
@@ -864,6 +885,26 @@ impl Database {
                 )
             };
             let _ = self.append_device_log(&mac, "INFO", "SOFTWARE", &net_msg);
+            if let Some(sec) = &payload.security_diag {
+                if sec.threats_detected > 0 {
+                    let _ = self.append_device_log(
+                        &mac,
+                        "ERROR",
+                        "SECURITY",
+                        &format!(
+                            "Ancaman Virus/Malware terdeteksi ({} ancaman): {}",
+                            sec.threats_detected, sec.detail
+                        ),
+                    );
+                } else if !sec.realtime_protection && sec.defender_enabled {
+                    let _ = self.append_device_log(
+                        &mac,
+                        "WARN",
+                        "SECURITY",
+                        &format!("Real-Time Protection nonaktif: {}", sec.detail),
+                    );
+                }
+            }
         }
 
         let updated = self
@@ -1068,7 +1109,7 @@ impl Database {
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
                     latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model,
                     ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at, auto_reboot_time,
-                    status_changed_at
+                    status_changed_at, shield_adblock, shield_defender_guard, pending_scan
              FROM devices WHERE mac_address = ?1",
         )?;
         stmt.query_row(params![mac], |row| Self::map_device_row(row, &networks))
@@ -1083,7 +1124,7 @@ impl Database {
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
                     latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model,
                     ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at, auto_reboot_time,
-                    status_changed_at
+                    status_changed_at, shield_adblock, shield_defender_guard, pending_scan
              FROM devices ORDER BY adopted ASC, department ASC, operator_name ASC",
         )?;
         let rows = stmt.query_map([], |row| Self::map_device_row(row, &networks))?;
@@ -1267,6 +1308,9 @@ impl Database {
         let status_changed_at: Option<DateTime<Utc>> = row
             .get::<_, Option<String>>(25)?
             .and_then(|s| DateTime::parse_from_rfc3339(&s).ok().map(|dt| dt.with_timezone(&Utc)));
+        let shield_adblock: bool = row.get::<_, Option<i64>>(26)?.unwrap_or(0) != 0;
+        let shield_defender_guard: bool = row.get::<_, Option<i64>>(27)?.unwrap_or(0) != 0;
+        let pending_scan: bool = row.get::<_, Option<i64>>(28)?.unwrap_or(0) != 0;
 
         let last_seen = last_seen_str.and_then(|s| {
             DateTime::parse_from_rfc3339(&s)
@@ -1337,6 +1381,9 @@ impl Database {
             auto_reboot_interval_days,
             auto_reboot_time,
             last_auto_reboot_at,
+            shield_adblock,
+            shield_defender_guard,
+            pending_scan,
             down_mute_note,
             adopted: adopted_i != 0,
             online,
@@ -1346,6 +1393,294 @@ impl Database {
             overall_health,
             latest_telemetry,
         })
+    }
+
+    // ========================================================================
+    // DiagNode Shield (Ad-Blocker, Malware Domain Blocklist & Defender Guard)
+    // ========================================================================
+
+    pub fn builtin_shield_domains() -> &'static [&'static str] {
+        &[
+            // Major Ad & Pop-up Networks
+            "doubleclick.net",
+            "ad.doubleclick.net",
+            "googleads.g.doubleclick.net",
+            "pagead2.googlesyndication.com",
+            "tpc.googlesyndication.com",
+            "googlesyndication.com",
+            "adservice.google.com",
+            "adservice.google.co.id",
+            "ads.youtube.com",
+            "ads.google.com",
+            "adclick.g.doubleclick.net",
+            "pubads.g.doubleclick.net",
+            "securepubads.g.doubleclick.net",
+            "ads.facebook.com",
+            "an.facebook.com",
+            "ads-api.twitter.com",
+            "ads.twitter.com",
+            "ads.tiktok.com",
+            "ads-sg.tiktok.com",
+            "analytics.tiktok.com",
+            "ads.yahoo.com",
+            "advertising.com",
+            "adnxs.com",
+            "ib.adnxs.com",
+            "taboola.com",
+            "cdn.taboola.com",
+            "trc.taboola.com",
+            "outbrain.com",
+            "widgets.outbrain.com",
+            "mgid.com",
+            "servicer.mgid.com",
+            "jsc.mgid.com",
+            "popads.net",
+            "c1.popads.net",
+            "c2.popads.net",
+            "popcash.net",
+            "propellerads.com",
+            "adsterra.com",
+            "effectivegatecpm.com",
+            "highcpmrevenuegate.com",
+            "exoclick.com",
+            "syndication.exoclick.com",
+            "juicyads.com",
+            "trafficjunky.net",
+            "revcontent.com",
+            "criteo.com",
+            "criteo.net",
+            "casalemedia.com",
+            "rubiconproject.com",
+            "openx.net",
+            "pubmatic.com",
+            "smartadserver.com",
+            "media.net",
+            "zedo.com",
+            "bidswitch.net",
+            "adform.net",
+            "adroll.com",
+            "amazon-adsystem.com",
+            "aax.amazon-adsystem.com",
+            // Trackers & Malvertising / Cryptominers
+            "coinhive.com",
+            "coin-hive.com",
+            "authedmine.com",
+            "cryptoloot.pro",
+            "minero.cc",
+            "jsecoin.com",
+            "webminepool.com",
+            "2mdn.net",
+            "scorecardresearch.com",
+            "quantserve.com",
+            "hotjar.com",
+            "mouseflow.com",
+            "clickadu.com",
+            "hilltopads.net",
+            "monetag.com",
+            "richpush.co",
+            "pushame.com",
+            "pushwelcome.com",
+            "notifpush.com",
+        ]
+    }
+
+    fn sanitize_domain_list(items: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in items {
+            let d = raw
+                .trim()
+                .trim_start_matches("http://")
+                .trim_start_matches("https://")
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if d.len() >= 3
+                && d.contains('.')
+                && d.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+                && !out.contains(&d)
+            {
+                out.push(d);
+            }
+        }
+        out
+    }
+
+    pub fn get_shield_config(&self) -> rusqlite::Result<ShieldConfig> {
+        let conn = self.conn.lock().unwrap();
+        let (bl_str, wl_str): (String, String) = conn
+            .query_row(
+                "SELECT custom_blacklist, custom_whitelist FROM shield_config WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or_default();
+        let custom_blacklist: Vec<String> = bl_str
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let custom_whitelist: Vec<String> = wl_str
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        Ok(ShieldConfig {
+            custom_blacklist,
+            custom_whitelist,
+            builtin_count: Self::builtin_shield_domains().len(),
+        })
+    }
+
+    pub fn update_shield_config(
+        &self,
+        req: &UpdateShieldConfigRequest,
+    ) -> Result<ShieldConfig, String> {
+        let bl = Self::sanitize_domain_list(&req.custom_blacklist);
+        let wl = Self::sanitize_domain_list(&req.custom_whitelist);
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO shield_config (id, custom_blacklist, custom_whitelist) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET custom_blacklist = excluded.custom_blacklist, custom_whitelist = excluded.custom_whitelist",
+            params![bl.join("\n"), wl.join("\n")],
+        )
+        .map_err(|e| format!("Gagal menyimpan konfigurasi Shield: {e}"))?;
+        drop(conn);
+        self.get_shield_config().map_err(|e| e.to_string())
+    }
+
+    pub fn set_device_shield(
+        &self,
+        mac_raw: &str,
+        req: &DeviceShieldRequest,
+    ) -> Result<DeviceRecord, String> {
+        let mac = normalize_mac(mac_raw);
+        let existing = self
+            .get_device_by_mac(&mac)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Perangkat tidak ditemukan".to_string())?;
+        let adblock = req.shield_adblock.unwrap_or(existing.shield_adblock);
+        let def_guard = req
+            .shield_defender_guard
+            .unwrap_or(existing.shield_defender_guard);
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE devices SET shield_adblock = ?1, shield_defender_guard = ?2 WHERE mac_address = ?3",
+                params![if adblock { 1 } else { 0 }, if def_guard { 1 } else { 0 }, mac],
+            )
+            .map_err(|e| format!("Gagal mengubah kebijakan Shield: {e}"))?;
+        }
+        let _ = self.append_device_log(
+            &mac,
+            "INFO",
+            "SECURITY",
+            &format!(
+                "Kebijakan DiagNode Shield diperbarui: Ad-Blocker={}, Defender Guard={}",
+                if adblock { "AKTIF" } else { "NONAKTIF" },
+                if def_guard { "AKTIF" } else { "NONAKTIF" }
+            ),
+        );
+        self.get_device_by_mac(&mac)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Perangkat tidak ditemukan".to_string())
+    }
+
+    pub fn apply_shield_all_pcs(&self, req: &DeviceShieldRequest) -> Result<usize, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut updated = 0usize;
+        if let Some(ad) = req.shield_adblock {
+            updated = conn
+                .execute(
+                    "UPDATE devices SET shield_adblock = ?1 WHERE device_type IN ('pc', 'laptop')",
+                    params![if ad { 1 } else { 0 }],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(dg) = req.shield_defender_guard {
+            let n = conn
+                .execute(
+                    "UPDATE devices SET shield_defender_guard = ?1 WHERE device_type IN ('pc', 'laptop')",
+                    params![if dg { 1 } else { 0 }],
+                )
+                .map_err(|e| e.to_string())?;
+            updated = updated.max(n);
+        }
+        Ok(updated)
+    }
+
+    pub fn request_device_scan(&self, mac_raw: &str) -> Result<DeviceRecord, String> {
+        let mac = normalize_mac(mac_raw);
+        {
+            let conn = self.conn.lock().unwrap();
+            let n = conn
+                .execute(
+                    "UPDATE devices SET pending_scan = 1 WHERE mac_address = ?1",
+                    params![mac],
+                )
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("Perangkat tidak ditemukan".to_string());
+            }
+        }
+        let _ = self.append_device_log(
+            &mac,
+            "INFO",
+            "SECURITY",
+            "Perintah Remote Quick Scan Antivirus (Windows Defender) dijadwalkan untuk dieksekusi Agent.",
+        );
+        self.get_device_by_mac(&mac)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Perangkat tidak ditemukan".to_string())
+    }
+
+    pub fn build_and_consume_agent_shield(&self, mac_raw: &str) -> AgentShieldInstructions {
+        let mac = normalize_mac(mac_raw);
+        let Ok(Some(dev)) = self.get_device_by_mac(&mac) else {
+            return AgentShieldInstructions::default();
+        };
+        if dev.pending_scan {
+            let conn = self.conn.lock().unwrap();
+            let _ = conn.execute(
+                "UPDATE devices SET pending_scan = 0 WHERE mac_address = ?1",
+                params![mac],
+            );
+        }
+        let cfg = self.get_shield_config().unwrap_or_default();
+        let wl: std::collections::HashSet<String> = cfg
+            .custom_whitelist
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+
+        let blocked_domains = if dev.shield_adblock {
+            let mut set = Vec::new();
+            for &d in Self::builtin_shield_domains() {
+                if !wl.contains(d) {
+                    set.push(d.to_string());
+                }
+            }
+            for d in &cfg.custom_blacklist {
+                let low = d.to_ascii_lowercase();
+                if !wl.contains(&low) && !set.contains(&low) {
+                    set.push(low);
+                }
+            }
+            set
+        } else {
+            Vec::new()
+        };
+
+        AgentShieldInstructions {
+            adblock_enabled: dev.shield_adblock,
+            defender_guard: dev.shield_defender_guard,
+            trigger_quick_scan: dev.pending_scan,
+            blocked_domains,
+        }
     }
 
     // ========================================================================
