@@ -1464,3 +1464,23 @@ table.noble-table tbody tr:hover {
   height: 34px;
   font-size: 12px;
 }
+
+.avatar-lg {
+  width: 68px;
+  height: 68px;
+  font-size: 22px;
+  border: 3px solid var(--primary-soft);
+  box-shadow: 0 4px 14px rgba(101, 113, 255, 0.18);
+}
+
+.auth-avatar-wrap {
+  display: flex;
+  justify-content: center;
+  margin-bottom: 12px;
+}
+
+.profile-chip .avatar {
+  width: 36px;
+  height: 36px;
+  border: 2px solid var(--primary-soft);
+}

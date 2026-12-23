@@ -204,6 +204,7 @@ async fn main() {
         // Public endpoints
         .route("/health", get(api_health))
         .route("/auth/login", post(api_login))
+        .route("/auth/avatar", get(api_user_avatar))
         .route("/telemetry", post(api_ingest_telemetry))
         // Authenticated endpoints (Admin & Teknisi)
         .route("/auth/logout", post(api_logout))
@@ -447,6 +448,12 @@ restart_agent() {{
   echo "  [OK] Service $SERVICE_NAME di-restart."
 }}
 
+stop_agent() {{
+  systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+  pkill -9 -f "$BIN_PATH" 2>/dev/null || true
+  echo "  [OK] Service $SERVICE_NAME dihentikan sementara."
+}}
+
 uninstall_clean() {{
   echo ""
   echo "  Menghapus DiagNode Agent secara bersih tanpa sisa..."
@@ -493,18 +500,20 @@ while true; do
   echo "      [2] Tes Koneksi (Kirim Telemetry Sekali)"
   echo "      [3] Cek Status Agent"
   echo "      [4] Restart Agent"
-  echo "      [5] Uninstall Agent (Bersih Tak Tersisa)"
+  echo "      [5] Stop Agent (Sementara)"
+  echo "      [6] Uninstall Bersih (Hapus Total Tak Tersisa)"
   echo ""
   echo "      [0] Exit"
   echo "  ____________________________________________________________"
   echo ""
-  read -r -p "  Pilih menu [1,2,3,4,5,0]: " choice
+  read -r -p "  Pilih menu [1,2,3,4,5,6,0]: " choice
   case "$choice" in
     1) install_systemd; read -r -p "  Tekan Enter..." ;;
     2) test_once; read -r -p "  Tekan Enter..." ;;
     3) show_status; read -r -p "  Tekan Enter..." ;;
     4) restart_agent; read -r -p "  Tekan Enter..." ;;
-    5) uninstall_clean; read -r -p "  Tekan Enter..." ;;
+    5) stop_agent; read -r -p "  Tekan Enter..." ;;
+    6) uninstall_clean; read -r -p "  Tekan Enter..." ;;
     0) break ;;
   esac
 done
@@ -639,6 +648,12 @@ function Restart-DiagNodeAgent {{
     Write-Host "`n  [OK] DiagNode Agent telah di-restart." -ForegroundColor Green
 }}
 
+function Stop-DiagNodeAgent {{
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    Get-Process -Name "diagnode-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Write-Host "`n  [OK] DiagNode Agent dihentikan sementara." -ForegroundColor Yellow
+}}
+
 function Uninstall-DiagNodeAgent {{
     Write-Host "`n  Menghapus DiagNode Agent secara bersih tanpa sisa..." -ForegroundColor Yellow
 
@@ -710,18 +725,20 @@ while ($true) {{
     Write-Host "      [2] " -NoNewline; Write-Host "Tes Koneksi (Kirim Sekali)" -ForegroundColor Cyan -NoNewline; Write-Host "     - Uji telemetry ke Server"
     Write-Host "      [3] " -NoNewline; Write-Host "Cek Status Agent" -ForegroundColor Yellow -NoNewline; Write-Host "               - Task & Proses Aktif"
     Write-Host "      [4] " -NoNewline; Write-Host "Restart Agent" -ForegroundColor White -NoNewline; Write-Host "                  - Mulai ulang service"
-    Write-Host "      [5] " -NoNewline; Write-Host "Uninstall Agent" -ForegroundColor Red -NoNewline; Write-Host "                - Hapus dari PC ini"
+    Write-Host "      [5] " -NoNewline; Write-Host "Stop Agent" -ForegroundColor DarkYellow -NoNewline; Write-Host "                     - Hentikan sementara"
+    Write-Host "      [6] " -NoNewline; Write-Host "Uninstall Bersih" -ForegroundColor Red -NoNewline; Write-Host "               - Hapus total tak tersisa"
     Write-Host ""
     Write-Host "      [0] Exit"
     Write-Host "  ____________________________________________________________" -ForegroundColor DarkGray
     Write-Host ""
-    $choice = Read-Host "  Pilih menu [1,2,3,4,5,0]"
+    $choice = Read-Host "  Pilih menu [1,2,3,4,5,6,0]"
     switch ($choice.Trim()) {{
         "1" {{ try {{ Install-DiagNodeAgent }} catch {{ Write-Host "  [ERROR] $_" -ForegroundColor Red }}; Read-Host "`n  Tekan Enter untuk kembali ke menu" | Out-Null }}
         "2" {{ try {{ Test-DiagNodeOnce }} catch {{ Write-Host "  [ERROR] $_" -ForegroundColor Red }}; Read-Host "`n  Tekan Enter untuk kembali ke menu" | Out-Null }}
         "3" {{ Show-AgentStatus; Read-Host "`n  Tekan Enter untuk kembali ke menu" | Out-Null }}
         "4" {{ Restart-DiagNodeAgent; Read-Host "`n  Tekan Enter untuk kembali ke menu" | Out-Null }}
-        "5" {{ Uninstall-DiagNodeAgent; Read-Host "`n  Tekan Enter untuk kembali ke menu" | Out-Null }}
+        "5" {{ Stop-DiagNodeAgent; Read-Host "`n  Tekan Enter untuk kembali ke menu" | Out-Null }}
+        "6" {{ Uninstall-DiagNodeAgent; Read-Host "`n  Tekan Enter untuk kembali ke menu" | Out-Null }}
         "0" {{ break }}
     }}
 }}
@@ -743,6 +760,34 @@ async fn api_login(
         Ok(res) => Json(res).into_response(),
         Err(msg) => err_response(StatusCode::UNAUTHORIZED, msg),
     }
+}
+
+#[derive(Deserialize)]
+struct AvatarQuery {
+    username: Option<String>,
+}
+
+async fn api_user_avatar(
+    State(state): State<AppState>,
+    Query(q): Query<AvatarQuery>,
+) -> Response {
+    let uname = q.username.unwrap_or_default().trim().to_ascii_lowercase();
+    if uname.is_empty() {
+        return Json(serde_json::json!({ "avatar_url": "", "full_name": "" })).into_response();
+    }
+    if let Ok(users) = state.db.list_users() {
+        if let Some(u) = users
+            .into_iter()
+            .find(|u| u.active && u.username.eq_ignore_ascii_case(&uname))
+        {
+            return Json(serde_json::json!({
+                "avatar_url": u.avatar_url,
+                "full_name": u.full_name
+            }))
+            .into_response();
+        }
+    }
+    Json(serde_json::json!({ "avatar_url": "", "full_name": "" })).into_response()
 }
 
 async fn api_logout(State(state): State<AppState>, auth: AuthUser) -> impl IntoResponse {

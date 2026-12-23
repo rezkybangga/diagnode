@@ -417,9 +417,65 @@ function renderAvatarInner(fullName, avatarUrl) {
   return esc(getInitials(fullName));
 }
 
+function saveUserAvatarCache(username, fullName, avatarUrl) {
+  if (!username) return;
+  try {
+    const key = username.trim().toLowerCase();
+    const map = JSON.parse(localStorage.getItem('diagnode_avatar_map') || '{}');
+    if (avatarUrl && avatarUrl.trim()) {
+      map[key] = { full_name: fullName || username, avatar_url: avatarUrl };
+    } else {
+      delete map[key];
+    }
+    localStorage.setItem('diagnode_avatar_map', JSON.stringify(map));
+  } catch (_) {}
+}
+
+let _avatarLookupTimer = null;
+function updateLoginHeaderAvatar(username) {
+  const wrap = document.getElementById('loginAvatarWrap');
+  const el = document.getElementById('loginHeaderAvatar');
+  if (!wrap || !el) return;
+  const key = (username || '').trim().toLowerCase();
+  if (!key) {
+    wrap.classList.add('hidden');
+    return;
+  }
+  try {
+    const map = JSON.parse(localStorage.getItem('diagnode_avatar_map') || '{}');
+    const entry = map[key];
+    if (entry && entry.avatar_url) {
+      el.innerHTML = renderAvatarInner(entry.full_name || key, entry.avatar_url);
+      wrap.classList.remove('hidden');
+    } else {
+      wrap.classList.add('hidden');
+    }
+  } catch (_) {
+    wrap.classList.add('hidden');
+  }
+  if (_avatarLookupTimer) clearTimeout(_avatarLookupTimer);
+  _avatarLookupTimer = setTimeout(async () => {
+    try {
+      const res = await fetch(`/api/auth/avatar?username=${encodeURIComponent(key)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const currentKey = (document.getElementById('loginUsername')?.value || '').trim().toLowerCase();
+      if (currentKey !== key) return;
+      if (data.avatar_url) {
+        saveUserAvatarCache(key, data.full_name, data.avatar_url);
+        el.innerHTML = renderAvatarInner(data.full_name || key, data.avatar_url);
+        wrap.classList.remove('hidden');
+      } else {
+        wrap.classList.add('hidden');
+      }
+    } catch (_) {}
+  }, 250);
+}
+
 function updateNavbarUser() {
   const u = state.user;
   if (!u) return;
+  saveUserAvatarCache(u.username, u.full_name, u.avatar_url);
   const avatarEl = document.getElementById('userAvatar');
   if (avatarEl) avatarEl.innerHTML = renderAvatarInner(u.full_name, u.avatar_url);
   const nameEl = document.getElementById('userFullName');
@@ -441,6 +497,9 @@ function loadRememberedLogin() {
       uEl.value = parsed.username || '';
       pEl.value = parsed.password || '';
       rEl.checked = true;
+      updateLoginHeaderAvatar(uEl.value);
+    } else if (uEl) {
+      updateLoginHeaderAvatar(uEl.value);
     }
   } catch (_) {}
 }
@@ -563,6 +622,7 @@ async function refreshAll(silent = false, forceRender = false) {
     state.sites = sites || [];
     if (users) {
       state.users = users;
+      users.forEach((u) => saveUserAvatarCache(u.username, u.full_name, u.avatar_url));
       const freshMe = users.find((x) => x.id === state.user?.id);
       if (freshMe) {
         state.user = freshMe;
@@ -2761,16 +2821,6 @@ function renderAgentGuide(root) {
           </button>
         </div>
 
-        <p style="margin:14px 0 6px;font-size:12.5px;color:var(--text-muted);">
-          <strong>Uninstall Bersih (Hapus Total Tanpa Sisa):</strong>
-        </p>
-        <div class="code-box-wrap">
-          <div class="code-block" id="agentUninstallCode" style="font-size:12.5px;color:#fca5a5;">${esc(uninstallCmd)}</div>
-          <button type="button" class="code-copy-btn" onclick="copyAgentCode(getAgentUninstallOneLiner(), this, 'Perintah Uninstall disalin!')" title="Copy perintah uninstall">
-            <i data-feather="copy"></i> Copy
-          </button>
-        </div>
-
         <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
           ${
             isWin
@@ -2822,22 +2872,26 @@ ____________________________________________________________
       [2] Tes Koneksi (Kirim Sekali)     - Uji telemetry ke Server
       [3] Cek Status Agent               - Task &amp; Proses Aktif
       [4] Restart Agent                  - Mulai ulang service
-      [5] Uninstall Agent                - Hapus bersih tak tersisa
+      [5] Stop Agent                     - Hentikan sementara
+      [6] Uninstall Bersih               - Hapus total tak tersisa
 
       [0] Exit
 ____________________________________________________________`
               : isLinux
-              ? `# Cek status systemd service
-sudo systemctl status diagnode-agent
+              ? `____________________________________________________________
 
-# Lihat log real-time agent
-sudo journalctl -u diagnode-agent -f
+         DiagNode Agent Installer &amp; Manager (Linux)
+____________________________________________________________
 
-# Restart agent
-sudo systemctl restart diagnode-agent
+      [1] Install &amp; Jalankan Service (systemd)
+      [2] Tes Koneksi (Kirim Telemetry Sekali)
+      [3] Cek Status Agent
+      [4] Restart Agent
+      [5] Stop Agent (Sementara)
+      [6] Uninstall Bersih (Hapus Total Tak Tersisa)
 
-# Uninstall bersih (hapus service, proses, binary &amp; folder)
-curl -fsSL "${esc(serverUrl)}/install.sh" | sudo bash -s -- --uninstall`
+      [0] Exit
+____________________________________________________________`
               : `# Cek log real-time container agent
 docker logs -f diagnode-agent
 
