@@ -3022,8 +3022,9 @@ function toggleAutoRebootDaysInput() {
   const daysEl = document.getElementById('rebootAutoDays');
   const timeEl = document.getElementById('rebootAutoTime');
   const badgeEl = document.getElementById('rebootSchedBadge');
-  if (daysEl) daysEl.disabled = !enabled;
-  if (timeEl) timeEl.disabled = !enabled;
+  // Biarkan kolom hari & jam selalu bisa diedit kapan saja meski sudah disimpan permanen
+  if (daysEl) daysEl.disabled = false;
+  if (timeEl) timeEl.disabled = false;
   if (badgeEl) {
     badgeEl.className = enabled ? 'badge badge-high' : 'badge badge-neutral';
     badgeEl.textContent = enabled
