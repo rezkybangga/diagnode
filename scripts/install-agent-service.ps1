@@ -26,11 +26,41 @@ $SourceExe   = if (Test-Path $LocalExe) {
 }
 
 if ($Uninstall) {
-    Write-Host "Menghapus background task $TaskName..." -ForegroundColor Yellow
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
-    Get-Process -Name "diagnode-agent" -ErrorAction SilentlyContinue | Stop-Process -Force
-    Remove-Item $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Host "DiagNode Agent berhasil di-uninstall." -ForegroundColor Green
+    Write-Host "Menghapus DiagNode Agent secara bersih tanpa sisa..." -ForegroundColor Yellow
+    try { Disable-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null } catch {}
+    try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null } catch {}
+    try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue } catch {}
+    cmd /c "schtasks /End /TN `"$TaskName`" >nul 2>&1"
+    cmd /c "schtasks /Delete /TN `"$TaskName`" /F >nul 2>&1"
+
+    $svc = Get-Service -Name $TaskName -ErrorAction SilentlyContinue
+    if ($svc) {
+        Stop-Service -Name $TaskName -Force -ErrorAction SilentlyContinue
+        cmd /c "sc.exe delete `"$TaskName`" >nul 2>&1"
+    }
+
+    for ($i = 0; $i -lt 6; $i++) {
+        Get-Process -Name "diagnode-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        cmd /c "taskkill /F /IM diagnode-agent.exe /T >nul 2>&1"
+        if (-not (Get-Process -Name "diagnode-agent" -ErrorAction SilentlyContinue)) { break }
+        Start-Sleep -Milliseconds 500
+    }
+
+    $AllDirs = @("C:\ProgramData\DiagNode", (Join-Path $env:LOCALAPPDATA "DiagNode")) | Select-Object -Unique
+    foreach ($dir in $AllDirs) {
+        if (Test-Path $dir) {
+            for ($r = 0; $r -lt 6; $r++) {
+                Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
+                if (-not (Test-Path $dir)) { break }
+                Start-Sleep -Milliseconds 500
+            }
+        }
+    }
+
+    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name $TaskName -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run" -Name $TaskName -ErrorAction SilentlyContinue
+
+    Write-Host "DiagNode Agent berhasil di-uninstall bersih tak tersisa." -ForegroundColor Green
     exit 0
 }
 

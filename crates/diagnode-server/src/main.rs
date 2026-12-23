@@ -16,8 +16,8 @@ use db::Database;
 use diagnode_shared::{
     AdoptDeviceRequest, BulkAdoptRequest, CreateNetworkConfigRequest, CreateSiteGroupRequest,
     CreateUserRequest, DeviceRecord, DownMuteNoteRequest, LoginRequest, PingResult,
-    RegisterDeviceRequest, ScanNetworkRequest, ScannedHost, TelemetryPayload, UpdateDeviceRequest,
-    UpdateUserRequest, UserInfo, UserRole,
+    RebootDeviceRequest, RegisterDeviceRequest, ScanNetworkRequest, ScannedHost, TelemetryPayload,
+    UpdateDeviceRequest, UpdateUserRequest, UserInfo, UserRole,
 };
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
@@ -158,8 +158,8 @@ async fn main() {
 
     seed::ensure_default_sites(&db);
 
-    if db.is_empty().unwrap_or(false) && std::env::var("DIAGNODE_NO_SEED").is_err() {
-        info!("Database kosong — mengisi data demo instansi awal (set DIAGNODE_NO_SEED=1 untuk menonaktifkan)...");
+    if db.is_empty().unwrap_or(false) && std::env::var("DIAGNODE_SEED_DEMO").is_ok() {
+        info!("Database kosong & DIAGNODE_SEED_DEMO aktif — mengisi data demo instansi awal...");
         seed::seed_demo_data(&db);
     }
 
@@ -226,6 +226,7 @@ async fn main() {
         .route("/devices/:mac/forget", post(api_forget_device))
         .route("/devices/:mac/down-note", post(api_set_down_note))
         .route("/devices/:mac/probe", post(api_probe_infra_device))
+        .route("/devices/:mac/reboot", post(api_reboot_device))
         .route("/devices/:mac/simulate", post(api_simulate_device))
         .route("/sites", get(api_list_sites).post(api_add_site))
         .route("/sites/:id", delete(api_delete_site))
@@ -246,7 +247,9 @@ async fn main() {
     let app = Router::new()
         .nest("/api", api_router)
         .route("/install.ps1", get(serve_install_ps1))
+        .route("/install.sh", get(serve_install_sh))
         .route("/download/diagnode-agent.exe", get(serve_agent_binary))
+        .route("/download/diagnode-agent-linux", get(serve_agent_linux_binary))
         .fallback_service(ServeDir::new(web_path).append_index_html_on_directories(true))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
@@ -309,6 +312,210 @@ async fn serve_agent_binary() -> Response {
         StatusCode::NOT_FOUND,
         "File diagnode-agent.exe belum ditemukan di server. Pastikan image Docker terbaru sudah di-build atau upload diagnode-agent.exe ke /app/diagnode-agent.exe.",
     )
+}
+
+async fn serve_agent_linux_binary() -> Response {
+    let candidates = [
+        std::env::var("DIAGNODE_AGENT_LINUX_BIN").unwrap_or_default(),
+        "/app/diagnode-agent-linux".to_string(),
+        "diagnode-agent-linux".to_string(),
+        "target/release/diagnode-agent".to_string(),
+        "target/x86_64-unknown-linux-gnu/release/diagnode-agent".to_string(),
+        "target/debug/diagnode-agent".to_string(),
+    ];
+
+    for path in candidates.iter().filter(|p| !p.is_empty()) {
+        if let Ok(bytes) = tokio::fs::read(path).await {
+            return (
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream"),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=\"diagnode-agent-linux\"",
+                    ),
+                ],
+                bytes,
+            )
+                .into_response();
+        }
+    }
+
+    err_response(
+        StatusCode::NOT_FOUND,
+        "File diagnode-agent-linux belum ditemukan di server. Build image Docker terbaru atau letakkan binary Linux di /app/diagnode-agent-linux.",
+    )
+}
+
+async fn serve_install_sh(
+    State(state): State<AppState>,
+    Host(host): Host,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<InstallScriptQuery>,
+) -> Response {
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(',').next().unwrap_or("http").trim())
+        .filter(|s| *s == "https" || *s == "http")
+        .unwrap_or("http");
+    let server_url = format!("{scheme}://{host}");
+    let default_subnet = state
+        .db
+        .list_networks()
+        .ok()
+        .and_then(|nets| nets.first().map(|n| n.cidr.clone()))
+        .unwrap_or_else(|| "10.10.10.0/24".to_string());
+    let subnet = q
+        .subnet
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_subnet);
+    let interval = q.interval.unwrap_or(15).clamp(5, 3600);
+
+    let script = format!(
+        r#"#!/usr/bin/env bash
+# ============================================================================
+# DiagNode Agent — Linux & Docker Server Installer / Clean Uninstaller
+# ============================================================================
+set -euo pipefail
+
+SERVER_URL="{server_url}"
+SUBNET="{subnet}"
+INTERVAL="{interval}"
+INSTALL_DIR="/opt/diagnode"
+BIN_PATH="$INSTALL_DIR/diagnode-agent"
+SERVICE_NAME="diagnode-agent"
+SERVICE_FILE="/etc/systemd/system/${{SERVICE_NAME}}.service"
+DOWNLOAD_URL="${{SERVER_URL}}/download/diagnode-agent-linux"
+
+if [ "${{EUID:-$(id -u)}}" -ne 0 ]; then
+  echo "[ERROR] Jalankan script ini dengan sudo / root: curl -fsSL \"${{SERVER_URL}}/install.sh\" | sudo bash"
+  exit 1
+fi
+
+download_agent() {{
+  mkdir -p "$INSTALL_DIR"
+  echo "  Mengunduh diagnode-agent-linux dari $DOWNLOAD_URL ..."
+  systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+  pkill -9 -f "$BIN_PATH" 2>/dev/null || true
+  curl -fSL "$DOWNLOAD_URL" -o "$BIN_PATH"
+  chmod +x "$BIN_PATH"
+  echo "  [OK] Binary terpasang di $BIN_PATH"
+}}
+
+install_systemd() {{
+  download_agent
+  cat > "$SERVICE_FILE" <<EOF
+[Unit]
+Description=DiagNode Hardware & Server Diagnostic Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${{BIN_PATH}} --server ${{SERVER_URL}} --subnet ${{SUBNET}} --interval ${{INTERVAL}} --allow-any-subnet
+Restart=always
+RestartSec=10
+WorkingDirectory=${{INSTALL_DIR}}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now "$SERVICE_NAME"
+  echo ""
+  echo "  [OK] DiagNode Agent terpasang sebagai systemd service & berjalan aktif!"
+  echo "  Buka Dashboard ${{SERVER_URL}} -> menu PC & Laptop -> klik Adopt."
+}}
+
+test_once() {{
+  [ -x "$BIN_PATH" ] || download_agent
+  echo "  Mengirim telemetry sekali ke ${{SERVER_URL}} ..."
+  "$BIN_PATH" --server "$SERVER_URL" --subnet "$SUBNET" --interval "$INTERVAL" --allow-any-subnet --once
+}}
+
+show_status() {{
+  echo ""
+  echo "  --- Status DiagNode Agent (Linux) ---"
+  echo "  Binary  : $([ -x "$BIN_PATH" ] && echo "ADA ($BIN_PATH)" || echo "TIDAK ADA")"
+  echo "  Service : $(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo "TIDAK TERDAFTAR")"
+  echo "  Proses  : $(pgrep -a -f diagnode-agent || echo "TIDAK BERJALAN")"
+}}
+
+restart_agent() {{
+  systemctl restart "$SERVICE_NAME" 2>/dev/null || true
+  echo "  [OK] Service $SERVICE_NAME di-restart."
+}}
+
+uninstall_clean() {{
+  echo ""
+  echo "  Menghapus DiagNode Agent secara bersih tanpa sisa..."
+  systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+  systemctl disable "$SERVICE_NAME" 2>/dev/null || true
+  rm -f "$SERVICE_FILE"
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl reset-failed 2>/dev/null || true
+
+  pkill -9 -f "diagnode-agent" 2>/dev/null || true
+  sleep 1
+
+  rm -rf "$INSTALL_DIR" /usr/local/bin/diagnode-agent /etc/diagnode /var/log/diagnode*
+
+  echo "  [VERIFIKASI BERSIH]"
+  echo "  - Systemd Service : $([ -f "$SERVICE_FILE" ] && echo "MASIH ADA" || echo "HILANG / BERSIH")"
+  echo "  - Proses Aktif    : $(pgrep -f diagnode-agent >/dev/null 2>&1 && echo "MASIH ADA" || echo "HILANG / BERSIH")"
+  echo "  - Folder Agent    : $([ -d "$INSTALL_DIR" ] && echo "MASIH ADA" || echo "HILANG / BERSIH")"
+  echo "  [OK] DiagNode Agent telah di-uninstall bersih tak tersisa!"
+}}
+
+case "${{1:-}}" in
+  --install)   install_systemd; exit 0 ;;
+  --uninstall) uninstall_clean; exit 0 ;;
+  --once)      test_once; exit 0 ;;
+  --status)    show_status; exit 0 ;;
+esac
+
+if [ ! -t 0 ]; then
+  install_systemd
+  exit 0
+fi
+
+while true; do
+  clear || true
+  echo ""
+  echo "  ____________________________________________________________"
+  echo ""
+  echo "         DiagNode Agent Installer & Manager (Linux)           "
+  echo "      Server: $SERVER_URL  |  Subnet: $SUBNET"
+  echo "  ____________________________________________________________"
+  echo ""
+  echo "      [1] Install & Jalankan Service (systemd)"
+  echo "      [2] Tes Koneksi (Kirim Telemetry Sekali)"
+  echo "      [3] Cek Status Agent"
+  echo "      [4] Restart Agent"
+  echo "      [5] Uninstall Agent (Bersih Tak Tersisa)"
+  echo ""
+  echo "      [0] Exit"
+  echo "  ____________________________________________________________"
+  echo ""
+  read -r -p "  Pilih menu [1,2,3,4,5,0]: " choice
+  case "$choice" in
+    1) install_systemd; read -r -p "  Tekan Enter..." ;;
+    2) test_once; read -r -p "  Tekan Enter..." ;;
+    3) show_status; read -r -p "  Tekan Enter..." ;;
+    4) restart_agent; read -r -p "  Tekan Enter..." ;;
+    5) uninstall_clean; read -r -p "  Tekan Enter..." ;;
+    0) break ;;
+  esac
+done
+"#
+    );
+
+    (
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        script,
+    )
+        .into_response()
 }
 
 async fn serve_install_ps1(
@@ -433,12 +640,61 @@ function Restart-DiagNodeAgent {{
 }}
 
 function Uninstall-DiagNodeAgent {{
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
-    Get-Process -Name "diagnode-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 500
-    Remove-Item $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
-    Write-Host "`n  [OK] DiagNode Agent berhasil dihapus dari PC ini." -ForegroundColor Yellow
+    Write-Host "`n  Menghapus DiagNode Agent secara bersih tanpa sisa..." -ForegroundColor Yellow
+
+    # 1. Nonaktifkan, hentikan, dan hapus Scheduled Task (PS + schtasks fallback)
+    try {{ Disable-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null }} catch {{}}
+    try {{ Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null }} catch {{}}
+    try {{ Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue }} catch {{}}
+    cmd /c "schtasks /End /TN `"$TaskName`" >nul 2>&1"
+    cmd /c "schtasks /Delete /TN `"$TaskName`" /F >nul 2>&1"
+
+    # 2. Hentikan Windows Service jika pernah terdaftar
+    $svc = Get-Service -Name $TaskName -ErrorAction SilentlyContinue
+    if ($svc) {{
+        Stop-Service -Name $TaskName -Force -ErrorAction SilentlyContinue
+        cmd /c "sc.exe delete `"$TaskName`" >nul 2>&1"
+    }}
+
+    # 3. Paksa hentikan seluruh proses diagnode-agent dan tunggu benar-benar tertutup
+    for ($i = 0; $i -lt 6; $i++) {{
+        Get-Process -Name "diagnode-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        cmd /c "taskkill /F /IM diagnode-agent.exe /T >nul 2>&1"
+        if (-not (Get-Process -Name "diagnode-agent" -ErrorAction SilentlyContinue)) {{ break }}
+        Start-Sleep -Milliseconds 500
+    }}
+
+    # 4. Hapus seluruh folder instalasi (ProgramData & LocalAppData) dengan retry
+    $AllDirs = @("C:\ProgramData\DiagNode", (Join-Path $env:LOCALAPPDATA "DiagNode")) | Select-Object -Unique
+    foreach ($dir in $AllDirs) {{
+        if (Test-Path $dir) {{
+            for ($r = 0; $r -lt 6; $r++) {{
+                Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
+                if (-not (Test-Path $dir)) {{ break }}
+                Start-Sleep -Milliseconds 500
+            }}
+        }}
+    }}
+
+    # 5. Bersihkan Registry Run / Startup shortcut jika ada
+    Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name $TaskName -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Run" -Name $TaskName -ErrorAction SilentlyContinue
+
+    # 6. Verifikasi hasil uninstall
+    $taskLeft = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    $procLeft = Get-Process -Name "diagnode-agent" -ErrorAction SilentlyContinue
+    $dirLeft  = $AllDirs | Where-Object {{ Test-Path $_ }}
+
+    Write-Host "`n  --- Verifikasi Uninstall Bersih ---" -ForegroundColor Cyan
+    Write-Host ("  Scheduled Task : " + (if ($taskLeft) {{ "MASIH ADA" }} else {{ "HILANG / BERSIH" }}))
+    Write-Host ("  Proses Aktif   : " + (if ($procLeft) {{ "MASIH ADA" }} else {{ "HILANG / BERSIH" }}))
+    Write-Host ("  Folder & File  : " + (if ($dirLeft)  {{ "MASIH ADA ($($dirLeft -join ', '))" }} else {{ "HILANG / BERSIH" }}))
+
+    if (-not $taskLeft -and -not $procLeft -and -not $dirLeft) {{
+        Write-Host "`n  [OK] DiagNode Agent berhasil di-uninstall bersih tak tersisa!" -ForegroundColor Green
+    }} else {{
+        Write-Host "`n  [PERINGATAN] Sebagian komponen butuh hak Administrator untuk dihapus. Jalankan PowerShell as Administrator lalu pilih [5]." -ForegroundColor Red
+    }}
 }}
 
 while ($true) {{
@@ -498,11 +754,11 @@ async fn api_me(auth: AuthUser) -> impl IntoResponse {
     Json(auth.user)
 }
 
-// -------------------- User Management (Admin Only) --------------------
+// -------------------- User Management (Admin & Teknisi Self-Password) --------------------
 
 async fn api_list_users(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    _auth: AuthUser,
 ) -> Response {
     match state.db.list_users() {
         Ok(users) => Json(users).into_response(),
@@ -523,10 +779,31 @@ async fn api_create_user(
 
 async fn api_update_user(
     State(state): State<AppState>,
-    _admin: AdminUser,
+    auth: AuthUser,
     Path(id): Path<String>,
-    Json(req): Json<UpdateUserRequest>,
+    Json(mut req): Json<UpdateUserRequest>,
 ) -> Response {
+    // Role-based access control:
+    // - Admin: can update any user (name, role, active, password, avatar)
+    // - Teknisi: can ONLY update their own account (password, name, avatar), never role/active or other users
+    if auth.user.role != UserRole::Admin {
+        if auth.user.role == UserRole::Teknisi {
+            if auth.user.id != id {
+                return err_response(
+                    StatusCode::FORBIDDEN,
+                    "Akses ditolak: Teknisi hanya dapat mengubah password akunnya sendiri.",
+                );
+            }
+            req.role = None;
+            req.active = None;
+        } else {
+            return err_response(
+                StatusCode::FORBIDDEN,
+                "Akses ditolak: selain level Admin tidak diperbolehkan mengubah password user.",
+            );
+        }
+    }
+
     match state.db.update_user(&id, &req) {
         Ok(user) => Json(user).into_response(),
         Err(msg) => err_response(StatusCode::BAD_REQUEST, msg),
@@ -1182,6 +1459,285 @@ async fn api_probe_infra_device(
     match probe_single_infra_device(&state.db, &state.events_tx, &device).await {
         Ok(updated) => Json(updated).into_response(),
         Err(msg) => err_response(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_reboot_device(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(mac): Path<String>,
+    Json(req): Json<RebootDeviceRequest>,
+) -> Response {
+    let device = match state.db.get_device_by_mac(&mac) {
+        Ok(Some(d)) => d,
+        Ok(None) => return err_response(StatusCode::NOT_FOUND, "Perangkat tidak ditemukan"),
+        Err(e) => return err_response(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+
+    let target_ip_str = device
+        .last_reported_ip
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&device.static_ip)
+        .trim()
+        .to_string();
+
+    let Ok(valid_ip) = target_ip_str.parse::<std::net::IpAddr>() else {
+        return err_response(StatusCode::BAD_REQUEST, "Alamat IP perangkat tidak valid");
+    };
+
+    let ssh_user = req
+        .ssh_username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(device.ssh_username.trim())
+        .to_string();
+    let ssh_pass = req
+        .ssh_password
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&device.ssh_password)
+        .to_string();
+
+    if ssh_user.is_empty() || ssh_pass.is_empty() {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "Username dan Password SSH belum diatur. Silakan isi skema SSH terlebih dahulu.",
+        );
+    }
+
+    // Validate SSH username to avoid shell injection
+    if !ssh_user
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "Username SSH hanya boleh berisi huruf, angka, titik, garis bawah, atau strip.",
+        );
+    }
+
+    if req.save_credentials {
+        let upd = UpdateDeviceRequest {
+            static_ip: None,
+            operator_name: None,
+            department: None,
+            location: None,
+            device_type: None,
+            network_block: None,
+            notes: None,
+            probe_mode: None,
+            snmp_community: None,
+            device_model: None,
+            ssh_username: Some(ssh_user.clone()),
+            ssh_password: Some(ssh_pass.clone()),
+        };
+        let _ = state.db.update_device(&device.mac_address, &upd);
+    }
+
+    let ip_str = valid_ip.to_string();
+    let user_c = ssh_user.clone();
+    let pass_c = ssh_pass.clone();
+    let res = tokio::task::spawn_blocking(move || execute_ssh_reboot(&ip_str, &user_c, &pass_c))
+        .await
+        .unwrap_or_else(|e| Err(format!("SSH task error: {e}")));
+
+    match res {
+        Ok(out) => {
+            let _ = state.db.append_device_log(
+                &device.mac_address,
+                "INFO",
+                "SSH",
+                &format!(
+                    "Perintah SSH 'reboot' berhasil dikirim ke {}@{} oleh {}",
+                    ssh_user, valid_ip, auth.user.username
+                ),
+            );
+            let _ = state.events_tx.send(
+                serde_json::json!({
+                    "type": "device_rebooted",
+                    "mac": device.mac_address,
+                    "ip": valid_ip.to_string()
+                })
+                .to_string(),
+            );
+            Json(serde_json::json!({
+                "ok": true,
+                "message": format!("Perintah SSH 'reboot' berhasil dikirim ke {} ({})", device.operator_name, valid_ip),
+                "output": out
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            let _ = state.db.append_device_log(
+                &device.mac_address,
+                "ERROR",
+                "SSH",
+                &format!("Gagal SSH reboot ke {}@{}: {}", ssh_user, valid_ip, err),
+            );
+            err_response(StatusCode::BAD_GATEWAY, format!("Gagal SSH Reboot: {err}"))
+        }
+    }
+}
+
+fn execute_ssh_reboot(ip: &str, username: &str, password: &str) -> Result<String, String> {
+    let target = format!("{username}@{ip}");
+
+    // 1. Linux/Docker preferred: sshpass + ssh (with UniFi-compatible legacy & modern algorithms)
+    #[cfg(not(target_os = "windows"))]
+    {
+        let ssh_opts_legacy = [
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ConnectTimeout=10",
+            "-o", "HostKeyAlgorithms=+ssh-rsa",
+            "-o", "PubkeyAcceptedAlgorithms=+ssh-rsa",
+            "-o", "KexAlgorithms=+diffie-hellman-group1-sha1,diffie-hellman-group14-sha1",
+        ];
+        if let Ok(out) = std::process::Command::new("sshpass")
+            .arg("-e")
+            .arg("ssh")
+            .args(&ssh_opts_legacy)
+            .arg(&target)
+            .arg("reboot")
+            .env("SSHPASS", password)
+            .output()
+        {
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // Note: UniFi reboot often drops the SSH connection immediately (exit code 255 / closed by remote host)
+            if out.status.success() || combined.to_lowercase().contains("closed by remote host") {
+                return Ok(combined.trim().to_string());
+            }
+            // Retry without legacy options in case remote or ssh rejects one of them
+            if let Ok(out2) = std::process::Command::new("sshpass")
+                .arg("-e")
+                .arg("ssh")
+                .args([
+                    "-o", "StrictHostKeyChecking=no",
+                    "-o", "UserKnownHostsFile=/dev/null",
+                    "-o", "ConnectTimeout=10",
+                ])
+                .arg(&target)
+                .arg("reboot")
+                .env("SSHPASS", password)
+                .output()
+            {
+                let combined2 = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out2.stdout),
+                    String::from_utf8_lossy(&out2.stderr)
+                );
+                if out2.status.success() || combined2.to_lowercase().contains("closed by remote host") {
+                    return Ok(combined2.trim().to_string());
+                }
+                return Err(combined2.trim().to_string());
+            }
+            return Err(combined.trim().to_string());
+        }
+        return Err("Utilitas 'sshpass' belum terpasang di server Linux/Docker.".to_string());
+    }
+
+    // 2. Windows: try plink.exe (PuTTY) first, then OpenSSH with SSH_ASKPASS
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        if let Ok(mut child) = std::process::Command::new("plink")
+            .args(["-ssh", "-pw", password, "-batch", &target, "reboot"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(b"y\n");
+            }
+            if let Ok(out) = child.wait_with_output() {
+                let combined = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if out.status.success() || combined.to_lowercase().contains("closed by remote host") {
+                    return Ok(combined.trim().to_string());
+                }
+                // If host key is not cached yet, retry accepting host key via stdin (without -batch)
+                if combined.to_lowercase().contains("host key is not cached")
+                    || combined.to_lowercase().contains("store key in cache")
+                {
+                    if let Ok(mut child2) = std::process::Command::new("plink")
+                        .args(["-ssh", "-pw", password, &target, "reboot"])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                    {
+                        if let Some(mut stdin2) = child2.stdin.take() {
+                            let _ = stdin2.write_all(b"y\n");
+                        }
+                        if let Ok(out2) = child2.wait_with_output() {
+                            let combined2 = format!(
+                                "{}{}",
+                                String::from_utf8_lossy(&out2.stdout),
+                                String::from_utf8_lossy(&out2.stderr)
+                            );
+                            if out2.status.success()
+                                || combined2.to_lowercase().contains("closed by remote host")
+                            {
+                                return Ok(combined2.trim().to_string());
+                            }
+                            return Err(combined2.trim().to_string());
+                        }
+                    }
+                }
+                return Err(combined.trim().to_string());
+            }
+        }
+
+        // Fallback: Windows OpenSSH with temporary SSH_ASKPASS batch script
+        let askpass_path = std::env::temp_dir().join(format!("diagnode_askpass_{}.cmd", uuid::Uuid::new_v4()));
+        let escaped_pw = password.replace('%', "%%");
+        let _ = std::fs::write(&askpass_path, format!("@echo off\r\necho {escaped_pw}\r\n"));
+
+        let res = std::process::Command::new("ssh")
+            .args([
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=NUL",
+                "-o", "ConnectTimeout=10",
+                "-o", "HostKeyAlgorithms=+ssh-rsa",
+                "-o", "PubkeyAcceptedAlgorithms=+ssh-rsa",
+                &target,
+                "reboot",
+            ])
+            .env("SSH_ASKPASS", &askpass_path)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("DISPLAY", "none")
+            .stdin(Stdio::null())
+            .output();
+
+        let _ = std::fs::remove_file(&askpass_path);
+
+        match res {
+            Ok(out) => {
+                let combined = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if out.status.success() || combined.to_lowercase().contains("closed by remote host") {
+                    Ok(combined.trim().to_string())
+                } else {
+                    Err(combined.trim().to_string())
+                }
+            }
+            Err(e) => Err(format!("Gagal menjalankan SSH client: {e}")),
+        }
     }
 }
 

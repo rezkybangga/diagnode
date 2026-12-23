@@ -18,22 +18,25 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
-# 1. Build Linux server binary
-RUN cargo build --release -p diagnode-server
+# 1. Build Linux server & Linux agent binaries
+RUN cargo build --release -p diagnode-server -p diagnode-agent
 
 # 2. Cross-compile Windows 64-bit client agent binary (.exe)
 RUN cargo build --release --target x86_64-pc-windows-gnu -p diagnode-agent
 
-# Runtime stage (minimal Debian slim with iputils-ping for live Ping console)
+# Runtime stage (minimal Debian slim with iputils-ping + openssh-client + sshpass for AP SSH reboot)
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     iputils-ping \
+    openssh-client \
+    sshpass \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY --from=builder /app/target/release/diagnode-server /app/diagnode-server
+COPY --from=builder /app/target/release/diagnode-agent /app/diagnode-agent-linux
 COPY --from=builder /app/target/x86_64-pc-windows-gnu/release/diagnode-agent.exe /app/diagnode-agent.exe
 COPY web /app/web
 
@@ -43,6 +46,7 @@ ENV DIAGNODE_BIND=0.0.0.0:8090
 ENV DIAGNODE_DB=/data/diagnode.db
 ENV DIAGNODE_WEB_DIR=/app/web
 ENV DIAGNODE_AGENT_BIN=/app/diagnode-agent.exe
+ENV DIAGNODE_AGENT_LINUX_BIN=/app/diagnode-agent-linux
 ENV RUST_LOG=diagnode_server=info,tower_http=info
 
 EXPOSE 8090

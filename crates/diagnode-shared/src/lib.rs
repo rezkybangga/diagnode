@@ -125,6 +125,10 @@ pub struct RegisterDeviceRequest {
     pub snmp_community: String,
     #[serde(default)]
     pub device_model: String,
+    #[serde(default)]
+    pub ssh_username: String,
+    #[serde(default)]
+    pub ssh_password: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +143,18 @@ pub struct UpdateDeviceRequest {
     pub probe_mode: Option<String>,
     pub snmp_community: Option<String>,
     pub device_model: Option<String>,
+    pub ssh_username: Option<String>,
+    pub ssh_password: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RebootDeviceRequest {
+    #[serde(default)]
+    pub ssh_username: Option<String>,
+    #[serde(default)]
+    pub ssh_password: Option<String>,
+    #[serde(default)]
+    pub save_credentials: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -497,6 +513,10 @@ pub struct DeviceRecord {
     #[serde(default)]
     pub device_model: String,
     #[serde(default)]
+    pub ssh_username: String,
+    #[serde(default)]
+    pub ssh_password: String,
+    #[serde(default)]
     pub down_mute_note: String,
     #[serde(default = "default_true")]
     pub adopted: bool,
@@ -588,6 +608,10 @@ pub struct BulkAdoptRequest {
     pub force_model: String,
     #[serde(default)]
     pub default_location: String,
+    #[serde(default)]
+    pub ssh_username: String,
+    #[serde(default)]
+    pub ssh_password: String,
     pub items: Vec<BulkAdoptItem>,
 }
 
@@ -654,6 +678,8 @@ pub struct UserInfo {
     pub full_name: String,
     pub role: UserRole,
     pub active: bool,
+    #[serde(default)]
+    pub avatar_url: String,
     pub created_at: DateTime<Utc>,
     pub last_login: Option<DateTime<Utc>>,
 }
@@ -676,6 +702,8 @@ pub struct CreateUserRequest {
     pub full_name: String,
     pub password: String,
     pub role: UserRole,
+    #[serde(default)]
+    pub avatar_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -684,6 +712,7 @@ pub struct UpdateUserRequest {
     pub password: Option<String>,
     pub role: Option<UserRole>,
     pub active: Option<bool>,
+    pub avatar_url: Option<String>,
 }
 
 /// Compute comprehensive weighted overall health score (0-100%) and Indonesian review text

@@ -16,8 +16,10 @@ const state = {
   searchQuery: '',
   filterCategory: 'all',
   filterType: 'all',
+  filterInfraType: 'all',
   filterDept: 'all',
   filterOnline: 'all',
+  agentPlatformTab: 'windows',
   charts: {},
   sse: null,
   pollTimer: null,
@@ -254,6 +256,13 @@ function openActionMenu(event, mac) {
         : ''
     }
     ${
+      d.device_type === 'access_point'
+        ? `<button class="action-menu-item" onclick="closeActionMenu(); openRebootApModal('${esc(mac)}')">
+             &#8635; Reboot AP (SSH)
+           </button>`
+        : ''
+    }
+    ${
       !d.online && d.adopted !== false
         ? `<button class="action-menu-item" onclick="closeActionMenu(); openDownNoteModal('${esc(mac)}')">
              &#128221; Catatan DOWN (Hentikan Notif)
@@ -389,6 +398,52 @@ async function fetchJSON(url, opts = {}) {
   return res.json();
 }
 
+function getInitials(name) {
+  return (
+    (name || 'US')
+      .split(' ')
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((s) => s[0].toUpperCase())
+      .join('') || 'US'
+  );
+}
+
+function renderAvatarInner(fullName, avatarUrl) {
+  if (avatarUrl && avatarUrl.trim()) {
+    return `<img src="${esc(avatarUrl)}" alt="${esc(fullName)}" class="avatar-img" />`;
+  }
+  return esc(getInitials(fullName));
+}
+
+function updateNavbarUser() {
+  const u = state.user;
+  if (!u) return;
+  const avatarEl = document.getElementById('userAvatar');
+  if (avatarEl) avatarEl.innerHTML = renderAvatarInner(u.full_name, u.avatar_url);
+  const nameEl = document.getElementById('userFullName');
+  if (nameEl) nameEl.textContent = u.full_name;
+  const roleEl = document.getElementById('userRoleLabel');
+  if (roleEl) roleEl.textContent = u.role === 'admin' ? 'Admin' : 'Teknisi';
+  // Manajemen User tampil untuk Admin & Teknisi (Teknisi hanya bisa ubah password sendiri)
+  document.getElementById('navUsersItem')?.classList.remove('hidden');
+}
+
+function loadRememberedLogin() {
+  try {
+    const raw = localStorage.getItem('diagnode_remember_creds');
+    const uEl = document.getElementById('loginUsername');
+    const pEl = document.getElementById('loginPassword');
+    const rEl = document.getElementById('loginRemember');
+    if (raw && uEl && pEl && rEl) {
+      const parsed = JSON.parse(atob(raw));
+      uEl.value = parsed.username || '';
+      pEl.value = parsed.password || '';
+      rEl.checked = true;
+    }
+  } catch (_) {}
+}
+
 function showLoginScreen(errorMsg = '') {
   if (state.sse) {
     state.sse.close();
@@ -400,6 +455,7 @@ function showLoginScreen(errorMsg = '') {
   }
   document.getElementById('mainApp')?.classList.add('hidden');
   document.getElementById('loginScreen')?.classList.remove('hidden');
+  loadRememberedLogin();
   const errEl = document.getElementById('loginError');
   if (errEl) {
     errEl.textContent = errorMsg;
@@ -411,22 +467,7 @@ function showLoginScreen(errorMsg = '') {
 function showMainApp() {
   document.getElementById('loginScreen')?.classList.add('hidden');
   document.getElementById('mainApp')?.classList.remove('hidden');
-
-  // Update navbar user info & role-based menu
-  const u = state.user;
-  if (u) {
-    const initials = u.full_name
-      .split(' ')
-      .filter(Boolean)
-      .slice(0, 2)
-      .map((s) => s[0].toUpperCase())
-      .join('') || 'US';
-    document.getElementById('userAvatar').textContent = initials;
-    document.getElementById('userFullName').textContent = u.full_name;
-    document.getElementById('userRoleLabel').textContent =
-      u.role === 'admin' ? 'Admin' : 'Teknisi';
-    document.getElementById('navUsersItem')?.classList.toggle('hidden', !isAdmin());
-  }
+  updateNavbarUser();
   if (window.feather) feather.replace();
 }
 
@@ -444,19 +485,27 @@ async function submitLogin(e) {
   errEl.classList.add('hidden');
   btn.disabled = true;
 
+  const username = document.getElementById('loginUsername').value.trim();
+  const password = document.getElementById('loginPassword').value;
+  const remember = Boolean(document.getElementById('loginRemember')?.checked);
+
   try {
     const data = await fetchJSON('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username: document.getElementById('loginUsername').value.trim(),
-        password: document.getElementById('loginPassword').value,
-      }),
+      body: JSON.stringify({ username, password }),
     });
     state.token = data.token;
     state.user = data.user;
     localStorage.setItem('diagnode_token', data.token);
-    document.getElementById('loginPassword').value = '';
+    if (remember) {
+      try {
+        localStorage.setItem('diagnode_remember_creds', btoa(JSON.stringify({ username, password })));
+      } catch (_) {}
+    } else {
+      localStorage.removeItem('diagnode_remember_creds');
+      document.getElementById('loginPassword').value = '';
+    }
     showMainApp();
     await startAuthenticatedSession();
     showToast(`Selamat datang, ${data.user.full_name}!`, 'success');
@@ -504,14 +553,21 @@ async function refreshAll(silent = false, forceRender = false) {
       fetchJSON('/api/devices'),
       fetchJSON('/api/networks'),
       fetchJSON('/api/sites'),
+      fetchJSON('/api/users'),
     ];
-    if (isAdmin()) reqs.push(fetchJSON('/api/users'));
     const [stats, devices, networks, sites, users] = await Promise.all(reqs);
     state.stats = stats;
     state.devices = devices;
     state.networks = networks;
     state.sites = sites || [];
-    if (users) state.users = users;
+    if (users) {
+      state.users = users;
+      const freshMe = users.find((x) => x.id === state.user?.id);
+      if (freshMe) {
+        state.user = freshMe;
+        updateNavbarUser();
+      }
+    }
 
     const alertCount = (stats.emergency_count || 0) + (stats.low_performance_count || 0);
     const badge = document.getElementById('sidebarAlertBadge');
@@ -841,16 +897,6 @@ function renderDashboard(root) {
         </div>
       </div>
     </div>
-
-    <div class="card">
-      <div class="card-body">
-        <div class="card-header-flex">
-          <span class="card-title"><i data-feather="list"></i> Daftar Monitoring Perangkat Real-time</span>
-          <button class="btn btn-outline-primary btn-sm" onclick="navigate('devices')">Lihat PC &amp; Laptop</button>
-        </div>
-        ${renderDeviceTableHtml(list)}
-      </div>
-    </div>
   `;
 
   initDashboardCharts(s);
@@ -1064,7 +1110,12 @@ function renderDevices(root) {
   const siteNames = [
     ...new Set([...state.sites.map((s) => s.name), ...state.devices.map((d) => d.department)]),
   ].sort();
-  const list = filteredDevices().filter((d) => d.device_type === 'pc' || d.device_type === 'laptop');
+  // Hanya tampilkan PC/Laptop yang sudah di-adopt ATAU yang benar-benar sudah terinstal & mengirim telemetry dari Agent
+  const list = filteredDevices().filter((d) => {
+    if (d.device_type !== 'pc' && d.device_type !== 'laptop') return false;
+    if (d.adopted === false && (!d.latest_telemetry || d.latest_telemetry.infra_diag)) return false;
+    return true;
+  });
 
   root.innerHTML = `
     <div class="page-header">
@@ -1119,11 +1170,20 @@ function renderDevices(root) {
 
 // -------------------- View: Access Point (UniFi & lainnya) --------------------
 function renderAccessPoints(root) {
+  const siteNames = [
+    ...new Set([...state.sites.map((s) => s.name), ...state.devices.map((d) => d.department)]),
+  ].filter(Boolean).sort();
+
   const list = state.devices.filter((d) => {
     if (d.device_type !== 'access_point') return false;
+    if (state.filterCategory !== 'all') {
+      if ((d.overall_health?.category || 'pending') !== state.filterCategory) return false;
+    }
+    if (state.filterOnline === 'on' && !d.online) return false;
+    if (state.filterOnline === 'off' && d.online) return false;
     if (state.filterDept !== 'all' && d.department !== state.filterDept) return false;
     if (state.searchQuery) {
-      const hay = `${d.operator_name} ${d.mac_address} ${d.static_ip} ${d.department} ${d.location} ${d.notes}`.toLowerCase();
+      const hay = `${d.operator_name} ${d.mac_address} ${d.static_ip} ${d.department} ${d.location} ${d.notes} ${d.device_model || ''}`.toLowerCase();
       if (!hay.includes(state.searchQuery)) return false;
     }
     return true;
@@ -1147,6 +1207,7 @@ function renderAccessPoints(root) {
         : '-';
 
       const triggerLbl = (d.probe_mode || 'ping').toUpperCase().replace('_', '+');
+      const sshReady = d.ssh_username && d.ssh_username.trim() ? '<span class="badge badge-high" style="padding:1px 5px;font-size:10px;margin-left:3px;" title="SSH siap untuk Reboot">SSH OK</span>' : '';
       return `
         <tr>
           <td>
@@ -1160,7 +1221,7 @@ function renderAccessPoints(root) {
           </td>
           <td>
             <div style="font-weight:500;">${vendorModel}</div>
-            <div class="mono text-muted" style="font-size:11px;">FW: ${esc(inf?.firmware_version || '-')} &bull; <span class="badge badge-primary" style="padding:1px 5px;font-size:10px;">${triggerLbl}</span></div>
+            <div class="mono text-muted" style="font-size:11px;">FW: ${esc(inf?.firmware_version || '-')} &bull; <span class="badge badge-primary" style="padding:1px 5px;font-size:10px;">${triggerLbl}</span>${sshReady}</div>
           </td>
           <td>
             <div class="mono">${esc(d.mac_address)}</div>
@@ -1169,7 +1230,7 @@ function renderAccessPoints(root) {
           <td>${uplink}<div class="text-muted mono" style="font-size:11px;margin-top:2px;">Ping: ${latency}</div></td>
           <td>${clientsCh}</td>
           <td>${tempPoe}</td>
-          <td>${healthPercentBadge(h)}</td>
+          <td>${healthBadge(h)}</td>
           <td>
             <div class="action-dropdown">
               <button type="button" class="btn btn-outline-primary btn-sm" onclick="openActionMenu(event, '${esc(d.mac_address)}')">
@@ -1186,7 +1247,7 @@ function renderAccessPoints(root) {
     <div class="page-header">
       <div>
         <h3 class="page-title">Monitoring Access Point (UniFi &amp; Merek Lainnya)</h3>
-        <p class="page-subtitle">Pemantauan agentless kondisi Access Point (UP/DOWN, Ping, Uplink Gigabit, Client, Suhu &amp; PoE)</p>
+        <p class="page-subtitle">Pemantauan agentless kondisi Access Point (UP/DOWN, Ping, Uplink Gigabit, Client, Suhu, PoE &amp; SSH Reboot)</p>
       </div>
       <div class="header-actions">
         <button class="btn btn-light" onclick="openScanModal('access_point')">
@@ -1200,6 +1261,27 @@ function renderAccessPoints(root) {
 
     <div class="card">
       <div class="card-body">
+        <div class="filter-bar">
+          <select class="form-control" style="max-width:220px;" onchange="state.filterCategory=this.value; renderCurrentView();">
+            <option value="all" ${state.filterCategory === 'all' ? 'selected' : ''}>Semua Kategori Performa</option>
+            <option value="high_performance" ${state.filterCategory === 'high_performance' ? 'selected' : ''}>High Performance (80–100%)</option>
+            <option value="medium_performance" ${state.filterCategory === 'medium_performance' ? 'selected' : ''}>Medium Performance (50–79%)</option>
+            <option value="low_performance" ${state.filterCategory === 'low_performance' ? 'selected' : ''}>Low Performance (30–49%)</option>
+            <option value="emergency" ${state.filterCategory === 'emergency' ? 'selected' : ''}>Darurat (&lt;30%)</option>
+          </select>
+
+          <select class="form-control" style="max-width:190px;" onchange="state.filterOnline=this.value; renderCurrentView();">
+            <option value="all" ${state.filterOnline === 'all' ? 'selected' : ''}>Semua Status Device</option>
+            <option value="on" ${state.filterOnline === 'on' ? 'selected' : ''}>UP (Aktif / Online)</option>
+            <option value="off" ${state.filterOnline === 'off' ? 'selected' : ''}>DOWN (Putus / Offline)</option>
+          </select>
+
+          <select class="form-control" style="max-width:260px;" onchange="state.filterDept=this.value; renderCurrentView();">
+            <option value="all">Semua Site / Group</option>
+            ${siteNames.map((dep) => `<option value="${esc(dep)}" ${state.filterDept === dep ? 'selected' : ''}>${esc(dep)}</option>`).join('')}
+          </select>
+        </div>
+
         ${
           list.length
             ? `<div class="table-responsive">
@@ -1213,7 +1295,7 @@ function renderAccessPoints(root) {
                        <th>Uplink &amp; Ping</th>
                        <th>Client / Channel</th>
                        <th>Suhu / PoE</th>
-                       <th>Kesehatan</th>
+                       <th>Performa / Kesehatan</th>
                        <th>Aksi</th>
                      </tr>
                    </thead>
@@ -1221,7 +1303,7 @@ function renderAccessPoints(root) {
                  </table>
                </div>`
             : `<p class="text-muted" style="text-align:center;padding:28px 0;">
-                 Belum ada Access Point terdaftar. Klik <strong>+ Tambah Access Point</strong> untuk mendaftarkan UniFi atau AP lainnya.
+                 Tidak ada Access Point yang cocok dengan filter saat ini.
                </p>`
         }
       </div>
@@ -1231,11 +1313,21 @@ function renderAccessPoints(root) {
 
 // -------------------- View: Switch Manage & Router (MikroTik, Cisco, dll.) --------------------
 function renderNetworkDevices(root) {
+  const siteNames = [
+    ...new Set([...state.sites.map((s) => s.name), ...state.devices.map((d) => d.department)]),
+  ].filter(Boolean).sort();
+
   const list = state.devices.filter((d) => {
     if (d.device_type !== 'switch_manage' && d.device_type !== 'router') return false;
+    if (state.filterInfraType !== 'all' && d.device_type !== state.filterInfraType) return false;
+    if (state.filterCategory !== 'all') {
+      if ((d.overall_health?.category || 'pending') !== state.filterCategory) return false;
+    }
+    if (state.filterOnline === 'on' && !d.online) return false;
+    if (state.filterOnline === 'off' && d.online) return false;
     if (state.filterDept !== 'all' && d.department !== state.filterDept) return false;
     if (state.searchQuery) {
-      const hay = `${d.operator_name} ${d.mac_address} ${d.static_ip} ${d.department} ${d.location} ${d.notes}`.toLowerCase();
+      const hay = `${d.operator_name} ${d.mac_address} ${d.static_ip} ${d.department} ${d.location} ${d.notes} ${d.device_model || ''}`.toLowerCase();
       if (!hay.includes(state.searchQuery)) return false;
     }
     return true;
@@ -1286,7 +1378,7 @@ function renderNetworkDevices(root) {
           <td>${uplink}<div class="text-muted mono" style="font-size:11px;margin-top:2px;">Ping: ${latency}</div></td>
           <td>${portsSummary}<div class="text-muted" style="font-size:11px;">${cpuTemp}</div></td>
           <td>${openPorts}</td>
-          <td>${healthPercentBadge(h)}</td>
+          <td>${healthBadge(h)}</td>
           <td>
             <div class="action-dropdown">
               <button type="button" class="btn btn-outline-primary btn-sm" onclick="openActionMenu(event, '${esc(d.mac_address)}')">
@@ -1303,7 +1395,7 @@ function renderNetworkDevices(root) {
     <div class="page-header">
       <div>
         <h3 class="page-title">Monitoring Switch Manage &amp; Router (MikroTik / Lainnya)</h3>
-        <p class="page-subtitle">Pemantauan agentless Switch Manage &amp; Router (UP/DOWN, Ping, Port Manajemen 8291/22/80/443, Uplink &amp; Kesehatan)</p>
+        <p class="page-subtitle">Pemantauan agentless Switch Manage &amp; Router (UP/DOWN, Ping, Port Manajemen 8291/22/80/443, Uplink &amp; Performa)</p>
       </div>
       <div class="header-actions">
         <button class="btn btn-light" onclick="openScanModal('switch_manage')">
@@ -1317,6 +1409,33 @@ function renderNetworkDevices(root) {
 
     <div class="card">
       <div class="card-body">
+        <div class="filter-bar">
+          <select class="form-control" style="max-width:220px;" onchange="state.filterCategory=this.value; renderCurrentView();">
+            <option value="all" ${state.filterCategory === 'all' ? 'selected' : ''}>Semua Kategori Performa</option>
+            <option value="high_performance" ${state.filterCategory === 'high_performance' ? 'selected' : ''}>High Performance (80–100%)</option>
+            <option value="medium_performance" ${state.filterCategory === 'medium_performance' ? 'selected' : ''}>Medium Performance (50–79%)</option>
+            <option value="low_performance" ${state.filterCategory === 'low_performance' ? 'selected' : ''}>Low Performance (30–49%)</option>
+            <option value="emergency" ${state.filterCategory === 'emergency' ? 'selected' : ''}>Darurat (&lt;30%)</option>
+          </select>
+
+          <select class="form-control" style="max-width:190px;" onchange="state.filterOnline=this.value; renderCurrentView();">
+            <option value="all" ${state.filterOnline === 'all' ? 'selected' : ''}>Semua Status Device</option>
+            <option value="on" ${state.filterOnline === 'on' ? 'selected' : ''}>UP (Aktif / Online)</option>
+            <option value="off" ${state.filterOnline === 'off' ? 'selected' : ''}>DOWN (Putus / Offline)</option>
+          </select>
+
+          <select class="form-control" style="max-width:180px;" onchange="state.filterInfraType=this.value; renderCurrentView();">
+            <option value="all" ${state.filterInfraType === 'all' ? 'selected' : ''}>Switch &amp; Router</option>
+            <option value="switch_manage" ${state.filterInfraType === 'switch_manage' ? 'selected' : ''}>Switch Manage</option>
+            <option value="router" ${state.filterInfraType === 'router' ? 'selected' : ''}>Router</option>
+          </select>
+
+          <select class="form-control" style="max-width:260px;" onchange="state.filterDept=this.value; renderCurrentView();">
+            <option value="all">Semua Site / Group</option>
+            ${siteNames.map((dep) => `<option value="${esc(dep)}" ${state.filterDept === dep ? 'selected' : ''}>${esc(dep)}</option>`).join('')}
+          </select>
+        </div>
+
         ${
           list.length
             ? `<div class="table-responsive">
@@ -1330,7 +1449,7 @@ function renderNetworkDevices(root) {
                        <th>Uplink &amp; Ping</th>
                        <th>Port / CPU &amp; Suhu</th>
                        <th>Port Layanan</th>
-                       <th>Kesehatan</th>
+                       <th>Performa / Kesehatan</th>
                        <th>Aksi</th>
                      </tr>
                    </thead>
@@ -1338,7 +1457,7 @@ function renderNetworkDevices(root) {
                  </table>
                </div>`
             : `<p class="text-muted" style="text-align:center;padding:28px 0;">
-                 Belum ada Switch Manage atau Router terdaftar. Klik tombol di kanan atas untuk mendaftarkan Switch Manage / Router MikroTik.
+                 Tidak ada Switch Manage atau Router yang cocok dengan filter saat ini.
                </p>`
         }
       </div>
@@ -1400,6 +1519,13 @@ async function renderDeviceDetail(root) {
             : `<button class="btn btn-outline-primary" onclick="triggerSimulate('${esc(d.mac_address)}')">
                  <i data-feather="zap"></i> Simulasi Diagnostik
                </button>`
+        }
+        ${
+          d.device_type === 'access_point'
+            ? `<button class="btn btn-outline-primary" onclick="openRebootApModal('${esc(d.mac_address)}')">
+                 <i data-feather="rotate-cw"></i> Reboot AP (SSH)
+               </button>`
+            : ''
         }
         <button class="btn btn-light" onclick="openLogModal('${esc(d.mac_address)}')">
           <i data-feather="terminal"></i> Log &amp; Ping
@@ -2058,6 +2184,21 @@ function renderRegister(root) {
                 : ''
             }
 
+            ${
+              isAp
+                ? `<div class="form-grid-2">
+                     <div class="form-group">
+                       <label>Skema SSH Username (UniFi / AP)</label>
+                       <input type="text" id="regSshUser" class="form-control mono" placeholder="Contoh: ubnt" autocomplete="off" />
+                     </div>
+                     <div class="form-group">
+                       <label>Skema SSH Password</label>
+                       <input type="password" id="regSshPass" class="form-control mono" placeholder="Password SSH untuk Reboot" autocomplete="new-password" />
+                     </div>
+                   </div>`
+                : ''
+            }
+
             <div class="form-group">
               <label>Catatan</label>
               <textarea id="regNotes" class="form-control" rows="2" placeholder="Opsional"></textarea>
@@ -2342,23 +2483,67 @@ async function renderLogs(root) {
   if (window.feather) feather.replace();
 }
 
-// -------------------- View: Agent Guide --------------------
-function getAgentInstallOneLiner() {
+// -------------------- View: Agent Guide (Windows, Linux & Docker) --------------------
+function getAgentParams() {
   const serverUrl = (document.getElementById('agentServerUrl')?.value || window.location.origin).trim().replace(/\/+$/, '');
   const subnet = (document.getElementById('agentSubnetSelect')?.value || state.networks[0]?.cidr || '10.10.10.0/24').trim();
   const interval = parseInt(document.getElementById('agentIntervalInput')?.value || '15', 10) || 15;
+  return { serverUrl, subnet, interval };
+}
+
+function getAgentInstallOneLiner(platform = state.agentPlatformTab || 'windows') {
+  const { serverUrl, subnet, interval } = getAgentParams();
+  if (platform === 'linux') {
+    return `curl -fsSL "${serverUrl}/install.sh?subnet=${subnet}&interval=${interval}" | sudo bash`;
+  }
+  if (platform === 'docker') {
+    return `docker run -d --name diagnode-agent --restart unless-stopped --network host debian:bookworm-slim bash -c 'apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null && curl -fsSL "${serverUrl}/download/diagnode-agent-linux" -o /usr/local/bin/diagnode-agent && chmod +x /usr/local/bin/diagnode-agent && exec /usr/local/bin/diagnode-agent --server "${serverUrl}" --subnet "${subnet}" --interval ${interval} --allow-any-subnet'`;
+  }
   return `irm "${serverUrl}/install.ps1?subnet=${subnet}&interval=${interval}" | iex`;
 }
 
+function getAgentUninstallOneLiner(platform = state.agentPlatformTab || 'windows') {
+  const { serverUrl } = getAgentParams();
+  if (platform === 'linux') {
+    return `curl -fsSL "${serverUrl}/install.sh" | sudo bash -s -- --uninstall`;
+  }
+  if (platform === 'docker') {
+    return `docker rm -f diagnode-agent`;
+  }
+  return `irm "${serverUrl}/install.ps1" | iex  # lalu pilih menu [5] Uninstall Agent (Bersih Tak Tersisa)`;
+}
+
+function getDockerComposeSnippet() {
+  const { serverUrl, subnet, interval } = getAgentParams();
+  return `services:
+  diagnode-agent:
+    image: debian:bookworm-slim
+    container_name: diagnode-agent
+    restart: unless-stopped
+    network_mode: host
+    command: >
+      bash -c 'apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
+      && curl -fsSL "${serverUrl}/download/diagnode-agent-linux" -o /usr/local/bin/diagnode-agent
+      && chmod +x /usr/local/bin/diagnode-agent
+      && exec /usr/local/bin/diagnode-agent --server "${serverUrl}" --subnet "${subnet}" --interval ${interval} --allow-any-subnet'`;
+}
+
 function updateAgentCommandPreview() {
+  const platform = state.agentPlatformTab || 'windows';
   const el = document.getElementById('agentOneLinerCode');
-  if (el) el.textContent = getAgentInstallOneLiner();
-  const dlScript = document.getElementById('btnDownloadInstallPs1');
+  if (el) el.textContent = getAgentInstallOneLiner(platform);
+  const unEl = document.getElementById('agentUninstallCode');
+  if (unEl) unEl.textContent = getAgentUninstallOneLiner(platform);
+  const dcEl = document.getElementById('agentDockerComposeCode');
+  if (dcEl) dcEl.textContent = getDockerComposeSnippet();
+  const dlScript = document.getElementById('btnDownloadInstallScript');
   if (dlScript) {
-    const serverUrl = (document.getElementById('agentServerUrl')?.value || window.location.origin).trim().replace(/\/+$/, '');
-    const subnet = (document.getElementById('agentSubnetSelect')?.value || state.networks[0]?.cidr || '10.10.10.0/24').trim();
-    const interval = parseInt(document.getElementById('agentIntervalInput')?.value || '15', 10) || 15;
-    dlScript.href = `${serverUrl}/install.ps1?subnet=${encodeURIComponent(subnet)}&interval=${interval}`;
+    const { serverUrl, subnet, interval } = getAgentParams();
+    if (platform === 'linux') {
+      dlScript.href = `${serverUrl}/install.sh?subnet=${encodeURIComponent(subnet)}&interval=${interval}`;
+    } else {
+      dlScript.href = `${serverUrl}/install.ps1?subnet=${encodeURIComponent(subnet)}&interval=${interval}`;
+    }
   }
 }
 
@@ -2384,11 +2569,10 @@ function copyTextToClipboard(text) {
   });
 }
 
-function copyAgentOneLiner(btnEl) {
-  const cmd = getAgentInstallOneLiner();
-  copyTextToClipboard(cmd)
+function copyAgentCode(text, btnEl, toastMsg = 'Perintah disalin ke clipboard!') {
+  copyTextToClipboard(text)
     .then(() => {
-      showToast('Perintah PowerShell disalin! Tinggal paste di PowerShell PC Client.', 'success');
+      showToast(toastMsg, 'success');
       if (btnEl) {
         const orig = btnEl.innerHTML;
         btnEl.classList.add('copied');
@@ -2404,28 +2588,79 @@ function copyAgentOneLiner(btnEl) {
     .catch(() => showToast('Gagal menyalin otomatis, silakan blok & Ctrl+C manual.', 'error'));
 }
 
+function copyAgentOneLiner(btnEl) {
+  const platform = state.agentPlatformTab || 'windows';
+  const label = platform === 'linux' ? 'Linux' : platform === 'docker' ? 'Docker' : 'PowerShell';
+  copyAgentCode(
+    getAgentInstallOneLiner(platform),
+    btnEl,
+    `Perintah ${label} disalin! Tinggal paste di terminal target.`
+  );
+}
+
 function renderAgentGuide(root) {
   const serverUrl = window.location.origin;
   const defaultCidr = state.networks[0]?.cidr || '10.10.10.0/24';
   const subnetOpts = state.networks.length
     ? state.networks.map((n) => `<option value="${esc(n.cidr)}">${esc(n.cidr)} — ${esc(n.description)}</option>`).join('')
     : `<option value="10.10.10.0/24">10.10.10.0/24</option>`;
-  const initialCmd = `irm "${serverUrl}/install.ps1?subnet=${defaultCidr}&interval=15" | iex`;
+  const tab = state.agentPlatformTab || 'windows';
+  const isWin = tab === 'windows';
+  const isLinux = tab === 'linux';
+  const isDocker = tab === 'docker';
+
+  const initialCmd = isWin
+    ? `irm "${serverUrl}/install.ps1?subnet=${defaultCidr}&interval=15" | iex`
+    : isLinux
+    ? `curl -fsSL "${serverUrl}/install.sh?subnet=${defaultCidr}&interval=15" | sudo bash`
+    : `docker run -d --name diagnode-agent --restart unless-stopped --network host debian:bookworm-slim bash -c 'apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null && curl -fsSL "${serverUrl}/download/diagnode-agent-linux" -o /usr/local/bin/diagnode-agent && chmod +x /usr/local/bin/diagnode-agent && exec /usr/local/bin/diagnode-agent --server "${serverUrl}" --subnet "${defaultCidr}" --interval 15 --allow-any-subnet'`;
+
+  const uninstallCmd = isWin
+    ? `irm "${serverUrl}/install.ps1" | iex  # lalu pilih menu [5] Uninstall Agent (Bersih Tak Tersisa)`
+    : isLinux
+    ? `curl -fsSL "${serverUrl}/install.sh" | sudo bash -s -- --uninstall`
+    : `docker rm -f diagnode-agent`;
+
+  const composeSnippet = `services:
+  diagnode-agent:
+    image: debian:bookworm-slim
+    container_name: diagnode-agent
+    restart: unless-stopped
+    network_mode: host
+    command: >
+      bash -c 'apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null
+      && curl -fsSL "${serverUrl}/download/diagnode-agent-linux" -o /usr/local/bin/diagnode-agent
+      && chmod +x /usr/local/bin/diagnode-agent
+      && exec /usr/local/bin/diagnode-agent --server "${serverUrl}" --subnet "${defaultCidr}" --interval 15 --allow-any-subnet'`;
 
   root.innerHTML = `
     <div class="page-header">
       <div>
         <h3 class="page-title">Panduan &amp; Installer Otomatis DiagNode Agent</h3>
-        <p class="page-subtitle">Cukup copy-paste 1 baris di PowerShell (Run as Administrator) pada PC / Laptop Client — tanpa perlu flashdisk</p>
+        <p class="page-subtitle">Mendukung PC / Laptop <strong>Windows</strong>, <strong>Linux Server</strong> (systemd), dan <strong>Docker Server</strong> — cukup copy-paste 1 baris</p>
       </div>
+    </div>
+
+    <div class="tab-bar">
+      <button type="button" class="tab-btn ${isWin ? 'active' : ''}" onclick="state.agentPlatformTab='windows'; renderCurrentView();">
+        <i data-feather="monitor"></i> Windows (PowerShell)
+      </button>
+      <button type="button" class="tab-btn ${isLinux ? 'active' : ''}" onclick="state.agentPlatformTab='linux'; renderCurrentView();">
+        <i data-feather="terminal"></i> Linux Server (Ubuntu / Debian / RHEL)
+      </button>
+      <button type="button" class="tab-btn ${isDocker ? 'active' : ''}" onclick="state.agentPlatformTab='docker'; renderCurrentView();">
+        <i data-feather="box"></i> Docker Server / Container
+      </button>
     </div>
 
     <div class="card">
       <div class="card-body">
         <div class="card-header-flex">
-          <span class="card-title"><i data-feather="terminal"></i> Installer 1-Baris PowerShell (Auto-Download &amp; Menu Interaktif)</span>
+          <span class="card-title"><i data-feather="terminal"></i>
+            ${isWin ? 'Installer 1-Baris PowerShell Windows (Auto-Download & Menu Interaktif)' : isLinux ? 'Installer 1-Baris Linux Server (Auto-Download & systemd Service)' : 'Deployment 1-Baris Docker Server (Host Hardware & Network Monitoring)'}
+          </span>
           <button class="btn btn-primary btn-sm" onclick="copyAgentOneLiner()">
-            <i data-feather="copy"></i> Copy Perintah PowerShell
+            <i data-feather="copy"></i> Copy Perintah Install
           </button>
         </div>
 
@@ -2435,7 +2670,7 @@ function renderAgentGuide(root) {
             <input type="text" id="agentServerUrl" class="form-control mono" value="${esc(serverUrl)}" oninput="updateAgentCommandPreview()" />
           </div>
           <div class="form-group" style="margin-bottom:0;">
-            <label>Blok Subnet Jaringan Client</label>
+            <label>Blok Subnet Jaringan Client / Server</label>
             <select id="agentSubnetSelect" class="form-control mono" onchange="updateAgentCommandPreview()">
               ${subnetOpts}
             </select>
@@ -2446,35 +2681,75 @@ function renderAgentGuide(root) {
           </div>
         </div>
 
-        <p style="margin-bottom:8px;font-size:13px;color:#495057;">
-          <strong>Langkah di PC Client:</strong> Buka <strong>Windows PowerShell (Run as Administrator)</strong>, lalu paste &amp; tekan Enter:
+        <p style="margin-bottom:8px;font-size:13px;color:var(--text-body);">
+          ${
+            isWin
+              ? '<strong>Langkah di PC Client Windows:</strong> Buka <strong>Windows PowerShell (Run as Administrator)</strong>, lalu paste &amp; tekan Enter:'
+              : isLinux
+              ? '<strong>Langkah di Linux Server:</strong> Buka terminal SSH sebagai <code>root</code> / <code>sudo</code>, lalu paste &amp; tekan Enter:'
+              : '<strong>Langkah di Docker Server / Portainer:</strong> Jalankan perintah <code>docker run</code> di bawah pada host Docker (menggunakan <code>--network host</code> agar IP/MAC host terbaca akurat):'
+          }
         </p>
         <div class="code-box-wrap">
-          <div class="code-block" id="agentOneLinerCode" style="font-size:13.5px;color:#7dd3fc;">${esc(initialCmd)}</div>
+          <div class="code-block" id="agentOneLinerCode" style="font-size:13px;color:#7dd3fc;">${esc(initialCmd)}</div>
           <button type="button" class="code-copy-btn" onclick="copyAgentOneLiner(this)" title="Copy seluruh script">
             <i data-feather="copy"></i> Copy
           </button>
         </div>
 
+        <p style="margin:14px 0 6px;font-size:12.5px;color:var(--text-muted);">
+          <strong>Uninstall Bersih (Hapus Total Tanpa Sisa):</strong>
+        </p>
+        <div class="code-box-wrap">
+          <div class="code-block" id="agentUninstallCode" style="font-size:12.5px;color:#fca5a5;">${esc(uninstallCmd)}</div>
+          <button type="button" class="code-copy-btn" onclick="copyAgentCode(getAgentUninstallOneLiner(), this, 'Perintah Uninstall disalin!')" title="Copy perintah uninstall">
+            <i data-feather="copy"></i> Copy
+          </button>
+        </div>
+
         <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
-          <a href="/download/diagnode-agent.exe" class="btn btn-outline-primary btn-sm" download="diagnode-agent.exe">
-            <i data-feather="download"></i> Download diagnode-agent.exe (Manual)
-          </a>
-          <a href="/install.ps1?subnet=${encodeURIComponent(defaultCidr)}&interval=15" id="btnDownloadInstallPs1" class="btn btn-light btn-sm" download="install-diagnode-agent.ps1">
-            <i data-feather="file-text"></i> Download Script install.ps1
-          </a>
+          ${
+            isWin
+              ? `<a href="/download/diagnode-agent.exe" class="btn btn-outline-primary btn-sm" download="diagnode-agent.exe">
+                   <i data-feather="download"></i> Download diagnode-agent.exe (Windows)
+                 </a>
+                 <a href="/install.ps1?subnet=${encodeURIComponent(defaultCidr)}&interval=15" id="btnDownloadInstallScript" class="btn btn-light btn-sm" download="install-diagnode-agent.ps1">
+                   <i data-feather="file-text"></i> Download Script install.ps1
+                 </a>`
+              : `<a href="/download/diagnode-agent-linux" class="btn btn-outline-primary btn-sm" download="diagnode-agent-linux">
+                   <i data-feather="download"></i> Download diagnode-agent-linux (Binary ELF x86_64)
+                 </a>
+                 <a href="/install.sh?subnet=${encodeURIComponent(defaultCidr)}&interval=15" id="btnDownloadInstallScript" class="btn btn-light btn-sm" download="install-diagnode-agent.sh">
+                   <i data-feather="file-text"></i> Download Script install.sh
+                 </a>`
+          }
         </div>
       </div>
     </div>
 
+    ${
+      isDocker
+        ? `<div class="card">
+             <div class="card-body">
+               <div class="card-header-flex">
+                 <span class="card-title"><i data-feather="layers"></i> Alternatif docker-compose.yml (Portainer Stack)</span>
+                 <button class="btn btn-light btn-sm" onclick="copyAgentCode(getDockerComposeSnippet(), this, 'docker-compose.yml disalin!')">
+                   <i data-feather="copy"></i> Copy YAML
+                 </button>
+               </div>
+               <div class="code-block" id="agentDockerComposeCode" style="font-size:12.5px;">${esc(composeSnippet)}</div>
+             </div>
+           </div>`
+        : ''
+    }
+
     <div class="grid-2">
       <div class="card">
         <div class="card-body">
-          <div class="card-title" style="margin-bottom:12px;"><i data-feather="list"></i> Tampilan Menu Interaktif di PC Client</div>
-          <p class="text-muted" style="font-size:12.5px;margin-bottom:10px;">
-            Setelah perintah di atas dijalankan, PowerShell di PC Client otomatis menampilkan menu pilihan berikut:
-          </p>
-          <div class="code-block" style="font-size:12px;">____________________________________________________________
+          <div class="card-title" style="margin-bottom:12px;"><i data-feather="list"></i> ${isWin ? 'Tampilan Menu Interaktif di Windows' : isLinux ? 'Menu Interaktif & Perintah Linux' : 'Manajemen Container Docker Agent'}</div>
+          <div class="code-block" style="font-size:12px;">${
+            isWin
+              ? `____________________________________________________________
 
              DiagNode Agent Installer &amp; Manager
 ____________________________________________________________
@@ -2483,23 +2758,42 @@ ____________________________________________________________
       [2] Tes Koneksi (Kirim Sekali)     - Uji telemetry ke Server
       [3] Cek Status Agent               - Task &amp; Proses Aktif
       [4] Restart Agent                  - Mulai ulang service
-      [5] Uninstall Agent                - Hapus dari PC ini
+      [5] Uninstall Agent                - Hapus bersih tak tersisa
 
       [0] Exit
-____________________________________________________________
+____________________________________________________________`
+              : isLinux
+              ? `# Cek status systemd service
+sudo systemctl status diagnode-agent
 
-  Pilih menu [1,2,3,4,5,0]:</div>
+# Lihat log real-time agent
+sudo journalctl -u diagnode-agent -f
+
+# Restart agent
+sudo systemctl restart diagnode-agent
+
+# Uninstall bersih (hapus service, proses, binary &amp; folder)
+curl -fsSL "${esc(serverUrl)}/install.sh" | sudo bash -s -- --uninstall`
+              : `# Cek log real-time container agent
+docker logs -f diagnode-agent
+
+# Restart agent
+docker restart diagnode-agent
+
+# Uninstall bersih container agent
+docker rm -f diagnode-agent`
+          }</div>
         </div>
       </div>
 
       <div class="card">
         <div class="card-body">
-          <div class="card-title" style="margin-bottom:12px;"><i data-feather="check-circle"></i> Alur Setelah Install di PC Client</div>
-          <ol style="padding-left:18px;line-height:1.9;color:#495057;font-size:13.5px;">
-            <li>Pilih menu <strong>[1] Install &amp; Jalankan Background</strong> — script otomatis mengunduh <code>diagnode-agent.exe</code> dari server ke <code>C:\ProgramData\DiagNode\</code> dan mendaftarkannya sebagai background task saat startup Windows.</li>
-            <li>Dalam ~15 detik, PC Client otomatis muncul di menu <strong>Perangkat PC / Laptop</strong> dengan status <strong>UP</strong> dan <strong>Agent Ready</strong>.</li>
-            <li>Klik tombol <strong>Adopt</strong>, isi <strong>Nama Operator</strong> &amp; pilih <strong>Site / Group</strong> (Fakultas / Unit Kerja / Lembaga), lalu simpan.</li>
-            <li>Setelah di-Adopt, tombol <strong>Detail</strong> &amp; <strong>Log (Live Ping + Aktivitas Hardware/Software)</strong> langsung aktif.</li>
+          <div class="card-title" style="margin-bottom:12px;"><i data-feather="check-circle"></i> Alur Setelah Install Agent</div>
+          <ol style="padding-left:18px;line-height:1.9;color:var(--text-body);font-size:13.5px;">
+            <li>Jalankan perintah install sesuai OS/Server target (Windows, Linux, atau Docker).</li>
+            <li>Dalam ~15 detik, perangkat otomatis muncul di menu <strong>PC &amp; Laptop</strong> dengan status <strong>UP</strong> dan <strong>Agent Ready</strong> (perangkat tanpa agent tidak akan muncul untuk di-Adopt).</li>
+            <li>Klik <strong>Aksi &rarr; Adopt Perangkat</strong>, isi Nama Operator / Server &amp; pilih <strong>Site / Group</strong>, lalu simpan.</li>
+            <li>Jika suatu saat ingin menghapus agent, jalankan menu/perintah <strong>Uninstall</strong> — seluruh task/service, proses aktif, binary, dan folder instalasi akan dibersihkan total tak tersisa.</li>
           </ol>
         </div>
       </div>
@@ -2522,6 +2816,8 @@ async function submitRegisterDevice(e) {
     probe_mode: document.getElementById('regProbeMode')?.value || 'ping',
     snmp_community: document.getElementById('regSnmpComm')?.value || 'public',
     device_model: document.getElementById('regModel')?.value?.trim() || '',
+    ssh_username: document.getElementById('regSshUser')?.value?.trim() || '',
+    ssh_password: document.getElementById('regSshPass')?.value || '',
   };
   try {
     const dev = await fetchJSON('/api/devices', {
@@ -2560,8 +2856,53 @@ function openEditModal(mac) {
   document.getElementById('editProbeMode').value = d.probe_mode || 'ping';
   document.getElementById('editSnmpComm').value = d.snmp_community || 'public';
   document.getElementById('editDeviceModel').value = d.device_model || '';
+  document.getElementById('editSshUser').value = d.ssh_username || '';
+  document.getElementById('editSshPass').value = '';
   document.getElementById('editNotes').value = d.notes || '';
   document.getElementById('editModal').classList.remove('hidden');
+}
+
+// -------------------- Reboot Access Point via SSH --------------------
+function openRebootApModal(mac) {
+  const d = state.devices.find((x) => x.mac_address === mac);
+  if (!d) return;
+  document.getElementById('rebootApMac').value = d.mac_address;
+  document.getElementById('rebootApTargetInfo').innerHTML =
+    `Target AP: <strong>${esc(d.operator_name)}</strong> (<span class="mono">${esc(d.static_ip)}</span> &bull; ${esc(d.department)})`;
+  document.getElementById('rebootSshUser').value = d.ssh_username || 'ubnt';
+  document.getElementById('rebootSshPass').value = d.ssh_password || '';
+  document.getElementById('rebootSaveCreds').checked = true;
+  document.getElementById('rebootApModal').classList.remove('hidden');
+  if (window.feather) feather.replace();
+}
+
+function closeRebootApModal() {
+  document.getElementById('rebootApModal').classList.add('hidden');
+}
+
+async function submitRebootAp(e) {
+  e.preventDefault();
+  const mac = document.getElementById('rebootApMac').value;
+  const ssh_username = document.getElementById('rebootSshUser').value.trim();
+  const ssh_password = document.getElementById('rebootSshPass').value;
+  const save_credentials = Boolean(document.getElementById('rebootSaveCreds')?.checked);
+  const btn = document.getElementById('btnConfirmRebootAp');
+  btn.disabled = true;
+  try {
+    showToast('Mengirim perintah SSH reboot ke Access Point...', 'info');
+    const res = await fetchJSON(`/api/devices/${encodeURIComponent(mac)}/reboot`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ssh_username, ssh_password, save_credentials }),
+    });
+    closeRebootApModal();
+    showToast(res.message || 'Perintah reboot berhasil dikirim!', 'success');
+    await refreshAll(true, true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 // -------------------- Adopt Device Flow --------------------
@@ -2828,6 +3169,8 @@ function openScanModal(defaultType = 'access_point') {
   siteSel.innerHTML = siteOptionsHtml(state.sites[0]?.name || '');
   document.getElementById('scanCidr').value = state.networks[0]?.cidr || '10.10.10.1/24';
   document.getElementById('scanForceModel').value = '';
+  if (document.getElementById('scanSshUser')) document.getElementById('scanSshUser').value = '';
+  if (document.getElementById('scanSshPass')) document.getElementById('scanSshPass').value = '';
   document.getElementById('scanStatusText').textContent = '';
   document.getElementById('btnBulkAdopt').classList.add('hidden');
   document.getElementById('scanResultsContainer').innerHTML =
@@ -2959,6 +3302,8 @@ async function submitBulkAdopt() {
     snmp_community: document.getElementById('scanSnmpComm').value.trim() || 'public',
     force_model: document.getElementById('scanForceModel').value.trim(),
     default_location: document.getElementById('scanDefaultLoc').value.trim() || '-',
+    ssh_username: document.getElementById('scanSshUser')?.value?.trim() || '',
+    ssh_password: document.getElementById('scanSshPass')?.value || '',
     items,
   };
 
@@ -3011,8 +3356,6 @@ function filterBySite(siteName) {
 }
 
 function renderSites(root) {
-  const defaultCidr = state.networks[0]?.cidr || '192.168.10.0/24';
-
   const cardsHtml = state.sites
     .map((s) => {
       const devs = state.devices.filter((d) => d.department === s.name);
@@ -3059,59 +3402,38 @@ function renderSites(root) {
     <div class="page-header">
       <div>
         <h3 class="page-title">Manajemen Site / Group (Fakultas, Unit Kerja &amp; Lembaga)</h3>
-        <p class="page-subtitle">Petakan perangkat PC &amp; Laptop berdasarkan Fakultas, Unit Kerja, atau Lembaga agar tidak tercampur</p>
+        <p class="page-subtitle">Petakan perangkat PC, Laptop, Access Point, Switch &amp; Router berdasarkan Site / Group</p>
       </div>
+      ${
+        isAdmin()
+          ? `<div class="header-actions">
+               <button class="btn btn-primary" onclick="openAddSiteModal()">
+                 <i data-feather="plus"></i> Tambah Site / Group Baru
+               </button>
+             </div>`
+          : ''
+      }
     </div>
-
-    ${
-      isAdmin()
-        ? `
-          <div class="card">
-            <div class="card-body">
-              <div class="card-title" style="margin-bottom:14px;"><i data-feather="plus-circle"></i> Tambah Site / Group Baru</div>
-              <form onsubmit="submitAddSite(event)">
-                <div class="form-grid-2">
-                  <div class="form-group">
-                    <label>Nama Site / Group *</label>
-                    <input type="text" id="siteName" class="form-control" placeholder="Contoh: Fakultas Ekonomi & Bisnis" required />
-                  </div>
-                  <div class="form-group">
-                    <label>Kategori *</label>
-                    <select id="siteCategory" class="form-control">
-                      <option value="Fakultas">Fakultas</option>
-                      <option value="Unit Kerja">Unit Kerja</option>
-                      <option value="Lembaga">Lembaga</option>
-                    </select>
-                  </div>
-                </div>
-                <div class="form-grid-2">
-                  <div class="form-group">
-                    <label>Kode Singkat</label>
-                    <input type="text" id="siteCode" class="form-control mono" placeholder="Contoh: FEB" />
-                  </div>
-                  <div class="form-group">
-                    <label>Subnet Default (CIDR)</label>
-                    <input type="text" id="siteSubnet" class="form-control mono" value="${esc(defaultCidr)}" />
-                  </div>
-                </div>
-                <div class="form-group">
-                  <label>Deskripsi</label>
-                  <input type="text" id="siteDesc" class="form-control" placeholder="Contoh: Gedung D — Ruang Kuliah & Lab Akuntansi" />
-                </div>
-                <button type="submit" class="btn btn-primary btn-sm">
-                  <i data-feather="save"></i> Simpan Site / Group
-                </button>
-              </form>
-            </div>
-          </div>
-        `
-        : ''
-    }
 
     <div class="grid-3">
       ${cardsHtml || '<p class="text-muted">Belum ada Site / Group terdaftar.</p>'}
     </div>
   `;
+}
+
+function openAddSiteModal() {
+  const defaultCidr = state.networks[0]?.cidr || '10.10.10.0/24';
+  document.getElementById('siteName').value = '';
+  document.getElementById('siteCategory').value = 'Fakultas';
+  document.getElementById('siteCode').value = '';
+  document.getElementById('siteSubnet').value = defaultCidr;
+  document.getElementById('siteDesc').value = '';
+  document.getElementById('addSiteModal').classList.remove('hidden');
+  if (window.feather) feather.replace();
+}
+
+function closeAddSiteModal() {
+  document.getElementById('addSiteModal').classList.add('hidden');
 }
 
 async function submitAddSite(e) {
@@ -3129,6 +3451,7 @@ async function submitAddSite(e) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+    closeAddSiteModal();
     showToast(`Site / Group "${s.name}" berhasil ditambahkan!`, 'success');
     await refreshAll(true, true);
   } catch (err) {
@@ -3164,6 +3487,8 @@ async function submitEditDevice(e) {
     probe_mode: document.getElementById('editProbeMode')?.value || 'ping',
     snmp_community: document.getElementById('editSnmpComm')?.value || 'public',
     device_model: document.getElementById('editDeviceModel')?.value?.trim() || '',
+    ssh_username: document.getElementById('editSshUser')?.value?.trim() || '',
+    ssh_password: document.getElementById('editSshPass')?.value || null,
     notes: document.getElementById('editNotes').value,
   };
   try {
@@ -3264,12 +3589,56 @@ function downloadMikrotikScript() {
   URL.revokeObjectURL(a.href);
 }
 
-// -------------------- View: User Management (Admin Only) --------------------
-function renderUsers(root) {
-  if (!isAdmin()) {
-    root.innerHTML = `<div class="card"><div class="card-body">Akses ditolak. Halaman Manajemen User khusus untuk <strong>Admin</strong>.</div></div>`;
+// -------------------- View: User Management (Admin & Teknisi Self-Edit) --------------------
+function handleAvatarFileChange(e, mode) {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  if (!file.type.startsWith('image/')) {
+    showToast('File harus berupa gambar (JPG/PNG/WebP).', 'error');
     return;
   }
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    const img = new Image();
+    img.onload = () => {
+      const maxDim = 200;
+      let w = img.width;
+      let h = img.height;
+      if (w > h && w > maxDim) {
+        h = Math.round((h * maxDim) / w);
+        w = maxDim;
+      } else if (h >= w && h > maxDim) {
+        w = Math.round((w * maxDim) / h);
+        h = maxDim;
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, w, h);
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.82);
+      const hiddenEl = document.getElementById(mode === 'new' ? 'newUserAvatarData' : 'editUserAvatarData');
+      const prevEl = document.getElementById(mode === 'new' ? 'newUserAvatarPreview' : 'editUserAvatarPreview');
+      if (hiddenEl) hiddenEl.value = dataUrl;
+      if (prevEl) prevEl.innerHTML = `<img src="${dataUrl}" alt="Preview" class="avatar-img" />`;
+    };
+    img.src = ev.target.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+function clearAvatarPreview(mode) {
+  const hiddenEl = document.getElementById(mode === 'new' ? 'newUserAvatarData' : 'editUserAvatarData');
+  const fileEl = document.getElementById(mode === 'new' ? 'newUserAvatarFile' : 'editUserAvatarFile');
+  const prevEl = document.getElementById(mode === 'new' ? 'newUserAvatarPreview' : 'editUserAvatarPreview');
+  if (hiddenEl) hiddenEl.value = '';
+  if (fileEl) fileEl.value = '';
+  if (prevEl) prevEl.textContent = 'U';
+}
+
+function renderUsers(root) {
+  const admin = isAdmin();
+  const isTeknisi = state.user?.role === 'teknisi';
 
   const rows = state.users
     .map((u) => {
@@ -3281,20 +3650,32 @@ function renderUsers(root) {
         ? '<span class="badge badge-high">Aktif</span>'
         : '<span class="badge badge-emergency">Nonaktif</span>';
       const isSelf = u.id === state.user?.id;
+      const canEdit = admin || (isTeknisi && isSelf);
+      const editBtnLabel = admin ? 'Edit / Reset PW' : 'Ubah Password / Foto';
+
       return `
         <tr>
           <td>
-            <div style="font-weight:500;">${esc(u.full_name)} ${isSelf ? '<span class="badge badge-neutral" style="margin-left:4px;">Anda</span>' : ''}</div>
-            <div class="mono text-muted" style="font-size:12px;">@${esc(u.username)}</div>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <div class="avatar avatar-sm">${renderAvatarInner(u.full_name, u.avatar_url)}</div>
+              <div>
+                <div style="font-weight:500;">${esc(u.full_name)} ${isSelf ? '<span class="badge badge-neutral" style="margin-left:4px;">Anda</span>' : ''}</div>
+                <div class="mono text-muted" style="font-size:12px;">@${esc(u.username)}</div>
+              </div>
+            </div>
           </td>
           <td>${roleBadge}</td>
           <td>${statusBadge}</td>
           <td class="text-muted">${formatTimeAgo(u.last_login)}</td>
           <td>
-            <div style="display:flex;gap:6px;">
-              <button class="btn btn-light btn-sm" onclick="openEditUserModal('${esc(u.id)}')">Edit / Reset PW</button>
+            <div style="display:flex;gap:6px;align-items:center;">
               ${
-                !isSelf
+                canEdit
+                  ? `<button class="btn btn-light btn-sm" onclick="openEditUserModal('${esc(u.id)}')">${editBtnLabel}</button>`
+                  : `<span class="text-muted" style="font-size:12px;">Hanya Admin</span>`
+              }
+              ${
+                admin && !isSelf
                   ? `<button class="btn btn-danger-outline btn-sm" onclick="deleteUser('${esc(u.id)}', '${esc(u.username)}')">Hapus</button>`
                   : ''
               }
@@ -3309,64 +3690,62 @@ function renderUsers(root) {
     <div class="page-header">
       <div>
         <h3 class="page-title">Manajemen User &amp; Hak Akses</h3>
-        <p class="page-subtitle">Kelola akun login aplikasi dengan role Admin dan Teknisi</p>
+        <p class="page-subtitle">
+          ${
+            admin
+              ? 'Kelola akun login aplikasi, foto profil header, dan hak akses Admin / Teknisi'
+              : 'Anda masuk sebagai <strong>Teknisi</strong> — Anda hanya dapat mengubah password &amp; foto profil akun Anda sendiri'
+          }
+        </p>
       </div>
+      ${
+        admin
+          ? `<div class="header-actions">
+               <button class="btn btn-primary" onclick="openAddUserModal()">
+                 <i data-feather="user-plus"></i> Tambah User Baru
+               </button>
+             </div>`
+          : ''
+      }
     </div>
 
-    <div class="grid-12">
-      <div class="card col-5">
-        <div class="card-body">
-          <div class="card-title" style="margin-bottom:14px;"><i data-feather="user-plus"></i> Tambah User Baru</div>
-          <form onsubmit="submitCreateUser(event)">
-            <div class="form-group">
-              <label>Nama Lengkap *</label>
-              <input type="text" id="newUserFullName" class="form-control" placeholder="Contoh: Raka Pratama" required />
-            </div>
-            <div class="form-group">
-              <label>Username *</label>
-              <input type="text" id="newUserUsername" class="form-control mono" placeholder="Contoh: teknisi_lab1" minlength="3" required />
-            </div>
-            <div class="form-group">
-              <label>Password *</label>
-              <input type="password" id="newUserPassword" class="form-control" placeholder="Minimal 6 karakter" minlength="6" required />
-            </div>
-            <div class="form-group">
-              <label>Role Akses *</label>
-              <select id="newUserRole" class="form-control">
-                <option value="teknisi">Teknisi (Monitoring, Diagnosa &amp; Registrasi PC)</option>
-                <option value="admin">Admin (Akses Penuh + Manajemen User)</option>
-              </select>
-            </div>
-            <button type="submit" class="btn btn-primary">
-              <i data-feather="plus"></i> Tambah User
-            </button>
-          </form>
+    <div class="card">
+      <div class="card-body">
+        <div class="card-header-flex">
+          <span class="card-title"><i data-feather="users"></i> Daftar User Terdaftar (${state.users.length})</span>
         </div>
-      </div>
-
-      <div class="card col-7">
-        <div class="card-body">
-          <div class="card-header-flex">
-            <span class="card-title"><i data-feather="users"></i> Daftar User Terdaftar (${state.users.length})</span>
-          </div>
-          <div class="table-responsive">
-            <table class="noble-table">
-              <thead>
-                <tr>
-                  <th>Nama &amp; Username</th>
-                  <th>Role</th>
-                  <th>Status</th>
-                  <th>Login Terakhir</th>
-                  <th>Aksi</th>
-                </tr>
-              </thead>
-              <tbody>${rows}</tbody>
-            </table>
-          </div>
+        <div class="table-responsive">
+          <table class="noble-table">
+            <thead>
+              <tr>
+                <th>Foto, Nama &amp; Username</th>
+                <th>Role</th>
+                <th>Status</th>
+                <th>Login Terakhir</th>
+                <th>Aksi</th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
         </div>
       </div>
     </div>
   `;
+}
+
+function openAddUserModal() {
+  if (!isAdmin()) return;
+  document.getElementById('newUserFullName').value = '';
+  document.getElementById('newUserUsername').value = '';
+  document.getElementById('newUserPassword').value = '';
+  document.getElementById('newUserRole').value = 'teknisi';
+  clearAvatarPreview('new');
+  document.getElementById('addUserModal').classList.remove('hidden');
+  if (window.feather) feather.replace();
+}
+
+function closeAddUserModal() {
+  document.getElementById('addUserModal').classList.add('hidden');
 }
 
 async function submitCreateUser(e) {
@@ -3376,6 +3755,7 @@ async function submitCreateUser(e) {
     username: document.getElementById('newUserUsername').value.trim(),
     password: document.getElementById('newUserPassword').value,
     role: document.getElementById('newUserRole').value,
+    avatar_url: document.getElementById('newUserAvatarData')?.value || '',
   };
   try {
     const u = await fetchJSON('/api/users', {
@@ -3383,6 +3763,7 @@ async function submitCreateUser(e) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+    closeAddUserModal();
     showToast(`User @${u.username} (${u.role}) berhasil ditambahkan!`, 'success');
     await refreshAll(true, true);
   } catch (err) {
@@ -3393,13 +3774,35 @@ async function submitCreateUser(e) {
 function openEditUserModal(id) {
   const u = state.users.find((x) => x.id === id);
   if (!u) return;
+  const admin = isAdmin();
+  const isSelf = u.id === state.user?.id;
+  if (!admin && !(state.user?.role === 'teknisi' && isSelf)) {
+    showToast('Akses ditolak: Anda hanya dapat mengubah akun Anda sendiri.', 'error');
+    return;
+  }
+
+  document.getElementById('editUserModalTitle').textContent = admin
+    ? 'Edit User, Foto & Reset Password'
+    : 'Ubah Password & Foto Profil Saya';
   document.getElementById('editUserId').value = u.id;
   document.getElementById('editUserUsername').value = u.username;
   document.getElementById('editUserFullName').value = u.full_name;
   document.getElementById('editUserRole').value = u.role;
   document.getElementById('editUserActive').value = String(u.active);
   document.getElementById('editUserPassword').value = '';
+
+  const roleRow = document.getElementById('editUserRoleRow');
+  if (roleRow) roleRow.classList.toggle('hidden', !admin);
+
+  const avData = document.getElementById('editUserAvatarData');
+  const avFile = document.getElementById('editUserAvatarFile');
+  const avPrev = document.getElementById('editUserAvatarPreview');
+  if (avData) avData.value = u.avatar_url || '';
+  if (avFile) avFile.value = '';
+  if (avPrev) avPrev.innerHTML = renderAvatarInner(u.full_name, u.avatar_url);
+
   document.getElementById('editUserModal').classList.remove('hidden');
+  if (window.feather) feather.replace();
 }
 
 function closeEditUserModal() {
@@ -3410,18 +3813,26 @@ async function submitEditUser(e) {
   e.preventDefault();
   const id = document.getElementById('editUserId').value;
   const pw = document.getElementById('editUserPassword').value.trim();
+  const admin = isAdmin();
   const payload = {
     full_name: document.getElementById('editUserFullName').value.trim(),
-    role: document.getElementById('editUserRole').value,
-    active: document.getElementById('editUserActive').value === 'true',
     password: pw.length ? pw : null,
+    avatar_url: document.getElementById('editUserAvatarData')?.value ?? '',
   };
+  if (admin) {
+    payload.role = document.getElementById('editUserRole').value;
+    payload.active = document.getElementById('editUserActive').value === 'true';
+  }
   try {
-    await fetchJSON(`/api/users/${encodeURIComponent(id)}`, {
+    const updated = await fetchJSON(`/api/users/${encodeURIComponent(id)}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+    if (updated && state.user && updated.id === state.user.id) {
+      state.user = updated;
+      updateNavbarUser();
+    }
     closeEditUserModal();
     showToast('Data user berhasil diperbarui', 'success');
     await refreshAll(true, true);

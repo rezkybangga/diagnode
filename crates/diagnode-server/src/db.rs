@@ -139,6 +139,18 @@ impl Database {
             "ALTER TABLE devices ADD COLUMN device_model TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN ssh_username TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN ssh_password TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''",
+            [],
+        );
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -276,8 +288,9 @@ impl Database {
         conn.execute(
             "INSERT INTO devices (
                 id, mac_address, static_ip, operator_name, department, location,
-                device_type, network_block, notes, probe_mode, snmp_community, device_model, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                device_type, network_block, notes, probe_mode, snmp_community, device_model,
+                ssh_username, ssh_password, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 id,
                 mac,
@@ -291,6 +304,8 @@ impl Database {
                 probe_mode,
                 snmp_comm,
                 req.device_model.trim(),
+                req.ssh_username.trim(),
+                req.ssh_password.trim(),
                 now.to_rfc3339()
             ],
         )
@@ -365,6 +380,15 @@ impl Database {
             .as_deref()
             .map(str::trim)
             .unwrap_or(&existing.device_model);
+        let ssh_username = req
+            .ssh_username
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(&existing.ssh_username);
+        let ssh_password = match req.ssh_password.as_deref() {
+            Some(p) if !p.is_empty() => p,
+            _ => &existing.ssh_password,
+        };
 
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -378,8 +402,10 @@ impl Database {
                 notes = ?7,
                 probe_mode = ?8,
                 snmp_community = ?9,
-                device_model = ?10
-             WHERE mac_address = ?11",
+                device_model = ?10,
+                ssh_username = ?11,
+                ssh_password = ?12
+             WHERE mac_address = ?13",
             params![
                 static_ip,
                 operator_name,
@@ -391,6 +417,8 @@ impl Database {
                 probe_mode,
                 snmp_community,
                 device_model,
+                ssh_username,
+                ssh_password,
                 mac
             ],
         )
@@ -529,10 +557,19 @@ impl Database {
         }
         payload.mac_address = mac.clone();
 
-        // Auto-discover agent devices that are not yet registered -> insert as Pending Adopt (adopted = 0)
+        // Auto-discover ONLY real agent devices (PC/Laptop/Server) that are not yet registered -> Pending Adopt (adopted = 0)
         let existing = self.get_device_by_mac(&mac).map_err(|e| e.to_string())?;
         let was_online = existing.as_ref().map(|d| d.online);
         if existing.is_none() {
+            if payload.infra_diag.is_some()
+                || payload.specs.hostname.trim().is_empty()
+                || payload.specs.os_name.trim().is_empty()
+            {
+                return Err(format!(
+                    "Perangkat {} belum terdaftar dan tidak mengirim telemetry agent PC/Server yang valid.",
+                    mac
+                ));
+            }
             let id = Uuid::new_v4().to_string();
             let now = Utc::now();
             let auto_type = if payload.battery_diag.as_ref().map(|b| b.present).unwrap_or(false) {
@@ -886,6 +923,16 @@ impl Database {
                     probe_mode: Some(probe_mode.to_string()),
                     snmp_community: Some(snmp_comm.to_string()),
                     device_model: Some(chosen_model),
+                    ssh_username: if !req.ssh_username.trim().is_empty() {
+                        Some(req.ssh_username.trim().to_string())
+                    } else {
+                        None
+                    },
+                    ssh_password: if !req.ssh_password.is_empty() {
+                        Some(req.ssh_password.clone())
+                    } else {
+                        None
+                    },
                 };
                 if let Ok(dev) = self.update_device(&mac, &upd) {
                     results.push(dev);
@@ -903,6 +950,8 @@ impl Database {
                     probe_mode: probe_mode.to_string(),
                     snmp_community: snmp_comm.to_string(),
                     device_model: chosen_model,
+                    ssh_username: req.ssh_username.trim().to_string(),
+                    ssh_password: req.ssh_password.clone(),
                 };
                 if let Ok(dev) = self.register_device(&reg) {
                     results.push(dev);
@@ -919,7 +968,8 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, mac_address, static_ip, last_reported_ip, operator_name, department,
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
-                    latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model
+                    latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model,
+                    ssh_username, ssh_password
              FROM devices WHERE mac_address = ?1",
         )?;
         stmt.query_row(params![mac], |row| Self::map_device_row(row, &networks))
@@ -932,7 +982,8 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, mac_address, static_ip, last_reported_ip, operator_name, department,
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
-                    latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model
+                    latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model,
+                    ssh_username, ssh_password
              FROM devices ORDER BY adopted ASC, department ASC, operator_name ASC",
         )?;
         let rows = stmt.query_map([], |row| Self::map_device_row(row, &networks))?;
@@ -1102,6 +1153,8 @@ impl Database {
         let snmp_community: String = row.get::<_, Option<String>>(16)?.unwrap_or_else(|| "public".to_string());
         let down_mute_note: String = row.get::<_, Option<String>>(17)?.unwrap_or_default();
         let device_model: String = row.get::<_, Option<String>>(18)?.unwrap_or_default();
+        let ssh_username: String = row.get::<_, Option<String>>(19)?.unwrap_or_default();
+        let ssh_password: String = row.get::<_, Option<String>>(20)?.unwrap_or_default();
 
         let last_seen = last_seen_str.and_then(|s| {
             DateTime::parse_from_rfc3339(&s)
@@ -1166,6 +1219,8 @@ impl Database {
             probe_mode,
             snmp_community,
             device_model,
+            ssh_username,
+            ssh_password,
             down_mute_note,
             adopted: adopted_i != 0,
             online,
@@ -1209,6 +1264,7 @@ impl Database {
                 full_name: "Administrator Instansi".to_string(),
                 password: "Admin@123".to_string(),
                 role: UserRole::Admin,
+                avatar_url: String::new(),
             })?;
             return Ok(true);
         }
@@ -1217,10 +1273,10 @@ impl Database {
 
     pub fn authenticate(&self, username: &str, password: &str) -> Result<LoginResponse, String> {
         let uname = username.trim().to_ascii_lowercase();
-        let row_opt: Option<(String, String, String, String, String, i64, String, Option<String>)> = {
+        let row_opt: Option<(String, String, String, String, String, i64, String, Option<String>, String)> = {
             let conn = self.conn.lock().unwrap();
             conn.query_row(
-                "SELECT id, username, full_name, password_hash, role, active, created_at, last_login
+                "SELECT id, username, full_name, password_hash, role, active, created_at, last_login, avatar_url
                  FROM users WHERE LOWER(username) = ?1",
                 params![uname],
                 |r| {
@@ -1233,6 +1289,7 @@ impl Database {
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
+                        r.get::<_, Option<String>>(8)?.unwrap_or_default(),
                     ))
                 },
             )
@@ -1240,7 +1297,7 @@ impl Database {
             .map_err(|e| e.to_string())?
         };
 
-        let Some((id, db_username, full_name, hash, role_str, active_i, created_str, _)) = row_opt else {
+        let Some((id, db_username, full_name, hash, role_str, active_i, created_str, _, avatar_url)) = row_opt else {
             return Err("Username atau password salah".to_string());
         };
 
@@ -1285,6 +1342,7 @@ impl Database {
                 full_name,
                 role: UserRole::from_str_lossy(&role_str),
                 active: true,
+                avatar_url,
                 created_at,
                 last_login: Some(now),
             },
@@ -1295,7 +1353,7 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT u.id, u.username, u.full_name, u.role, u.active, u.created_at, u.last_login
+            "SELECT u.id, u.username, u.full_name, u.role, u.active, u.created_at, u.last_login, u.avatar_url
              FROM sessions s
              JOIN users u ON u.id = s.user_id
              WHERE s.token = ?1 AND s.expires_at > ?2 AND u.active = 1",
@@ -1315,7 +1373,7 @@ impl Database {
     pub fn list_users(&self) -> rusqlite::Result<Vec<UserInfo>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, username, full_name, role, active, created_at, last_login
+            "SELECT id, username, full_name, role, active, created_at, last_login, avatar_url
              FROM users ORDER BY role ASC, full_name ASC",
         )?;
         let rows = stmt.query_map([], Self::map_user_row)?;
@@ -1325,7 +1383,7 @@ impl Database {
     pub fn get_user_by_id(&self, id: &str) -> rusqlite::Result<Option<UserInfo>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, username, full_name, role, active, created_at, last_login
+            "SELECT id, username, full_name, role, active, created_at, last_login, avatar_url
              FROM users WHERE id = ?1",
         )?;
         stmt.query_row(params![id], Self::map_user_row).optional()
@@ -1354,9 +1412,9 @@ impl Database {
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
-                "INSERT INTO users (id, username, full_name, password_hash, role, active, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
-                params![id, username, full_name, hash, req.role.as_str(), now.to_rfc3339()],
+                "INSERT INTO users (id, username, full_name, password_hash, role, active, avatar_url, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7)",
+                params![id, username, full_name, hash, req.role.as_str(), req.avatar_url.trim(), now.to_rfc3339()],
             )
             .map_err(|e| format!("Gagal menambah user (username mungkin sudah digunakan): {e}"))?;
         }
@@ -1380,6 +1438,11 @@ impl Database {
             .unwrap_or(&existing.full_name);
         let role = req.role.as_ref().unwrap_or(&existing.role);
         let active = req.active.unwrap_or(existing.active);
+        let avatar_url = req
+            .avatar_url
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(&existing.avatar_url);
 
         // Prevent demoting or deactivating the last active admin
         if existing.role == UserRole::Admin && (role != &UserRole::Admin || !active) {
@@ -1411,14 +1474,14 @@ impl Database {
             let conn = self.conn.lock().unwrap();
             if let Some(hash) = new_hash {
                 conn.execute(
-                    "UPDATE users SET full_name = ?1, role = ?2, active = ?3, password_hash = ?4 WHERE id = ?5",
-                    params![full_name, role.as_str(), if active { 1 } else { 0 }, hash, id],
+                    "UPDATE users SET full_name = ?1, role = ?2, active = ?3, avatar_url = ?4, password_hash = ?5 WHERE id = ?6",
+                    params![full_name, role.as_str(), if active { 1 } else { 0 }, avatar_url, hash, id],
                 )
                 .map_err(|e| e.to_string())?;
             } else {
                 conn.execute(
-                    "UPDATE users SET full_name = ?1, role = ?2, active = ?3 WHERE id = ?4",
-                    params![full_name, role.as_str(), if active { 1 } else { 0 }, id],
+                    "UPDATE users SET full_name = ?1, role = ?2, active = ?3, avatar_url = ?4 WHERE id = ?5",
+                    params![full_name, role.as_str(), if active { 1 } else { 0 }, avatar_url, id],
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -1471,6 +1534,7 @@ impl Database {
         let active_i: i64 = row.get(4)?;
         let created_str: String = row.get(5)?;
         let last_login_str: Option<String> = row.get(6)?;
+        let avatar_url: String = row.get::<_, Option<String>>(7)?.unwrap_or_default();
 
         let created_at = DateTime::parse_from_rfc3339(&created_str)
             .map(|dt| dt.with_timezone(&Utc))
@@ -1487,6 +1551,7 @@ impl Database {
             full_name,
             role: UserRole::from_str_lossy(&role_str),
             active: active_i != 0,
+            avatar_url,
             created_at,
             last_login,
         })

@@ -27,6 +27,10 @@
           <label>Password</label>
           <input type="password" id="loginPassword" class="form-control" placeholder="Masukkan password" autocomplete="current-password" required />
         </div>
+        <div class="form-group" style="display:flex;align-items:center;gap:8px;margin-bottom:14px;">
+          <input type="checkbox" id="loginRemember" style="width:16px;height:16px;cursor:pointer;" />
+          <label for="loginRemember" style="margin:0;cursor:pointer;font-weight:400;font-size:13px;">Remember Me (Simpan username &amp; password otomatis)</label>
+        </div>
         <button type="submit" class="btn btn-primary" style="width:100%;margin-top:6px;padding:10px;" id="loginBtn">
           <i data-feather="log-in"></i> Masuk ke Aplikasi
         </button>
@@ -246,6 +250,16 @@
             <label>Model Perangkat (opsional — misal UAP-AC-Pro / LGS310MPC / RB5009)</label>
             <input type="text" id="editDeviceModel" class="form-control" placeholder="Kosongkan untuk auto-detect" />
           </div>
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label>SSH Username (Access Point / UniFi)</label>
+              <input type="text" id="editSshUser" class="form-control mono" placeholder="Contoh: ubnt / admin" autocomplete="off" />
+            </div>
+            <div class="form-group">
+              <label>SSH Password (kosongkan jika tidak diubah)</label>
+              <input type="password" id="editSshPass" class="form-control mono" placeholder="Password SSH AP" autocomplete="new-password" />
+            </div>
+          </div>
           <div class="form-group">
             <label>Catatan</label>
             <textarea id="editNotes" class="form-control" rows="2"></textarea>
@@ -329,16 +343,125 @@
     </div>
   </div>
 
-  <!-- Edit User Modal (Admin) -->
+  <!-- Add Site / Group Modal -->
+  <div class="modal-backdrop hidden" id="addSiteModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h5>Tambah Site / Group Baru</h5>
+        <button class="icon-close" onclick="closeAddSiteModal()"><i data-feather="x"></i></button>
+      </div>
+      <form onsubmit="submitAddSite(event)">
+        <div class="modal-body">
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label>Nama Site / Group *</label>
+              <input type="text" id="siteName" class="form-control" placeholder="Contoh: Fakultas Ekonomi &amp; Bisnis" required />
+            </div>
+            <div class="form-group">
+              <label>Kategori *</label>
+              <select id="siteCategory" class="form-control">
+                <option value="Fakultas">Fakultas</option>
+                <option value="Unit Kerja">Unit Kerja</option>
+                <option value="Lembaga">Lembaga</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label>Kode Singkat</label>
+              <input type="text" id="siteCode" class="form-control mono" placeholder="Contoh: FEB" />
+            </div>
+            <div class="form-group">
+              <label>Subnet Default (CIDR)</label>
+              <input type="text" id="siteSubnet" class="form-control mono" placeholder="10.10.10.0/24" />
+            </div>
+          </div>
+          <div class="form-group">
+            <label>Deskripsi</label>
+            <input type="text" id="siteDesc" class="form-control" placeholder="Contoh: Gedung D — Ruang Kuliah &amp; Lab Akuntansi" />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-light" onclick="closeAddSiteModal()">Batal</button>
+          <button type="submit" class="btn btn-primary">
+            <i data-feather="save"></i> Simpan Site / Group
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Add User Modal (Admin) -->
+  <div class="modal-backdrop hidden" id="addUserModal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h5>Tambah User Baru</h5>
+        <button class="icon-close" onclick="closeAddUserModal()"><i data-feather="x"></i></button>
+      </div>
+      <form onsubmit="submitCreateUser(event)">
+        <div class="modal-body">
+          <div class="form-group">
+            <label>Foto Profil (opsional)</label>
+            <div style="display:flex;align-items:center;gap:12px;">
+              <div class="avatar avatar-preview" id="newUserAvatarPreview">U</div>
+              <div style="flex:1;">
+                <input type="file" id="newUserAvatarFile" class="form-control" accept="image/*" onchange="handleAvatarFileChange(event, 'new')" />
+                <input type="hidden" id="newUserAvatarData" value="" />
+              </div>
+              <button type="button" class="btn btn-light btn-sm" onclick="clearAvatarPreview('new')">Hapus</button>
+            </div>
+          </div>
+          <div class="form-group">
+            <label>Nama Lengkap *</label>
+            <input type="text" id="newUserFullName" class="form-control" placeholder="Contoh: Raka Pratama" required />
+          </div>
+          <div class="form-group">
+            <label>Username *</label>
+            <input type="text" id="newUserUsername" class="form-control mono" placeholder="Contoh: teknisi_lab1" minlength="3" required />
+          </div>
+          <div class="form-group">
+            <label>Password *</label>
+            <input type="password" id="newUserPassword" class="form-control" placeholder="Minimal 6 karakter" minlength="6" required />
+          </div>
+          <div class="form-group">
+            <label>Role Akses *</label>
+            <select id="newUserRole" class="form-control">
+              <option value="teknisi">Teknisi (Monitoring, Diagnosa &amp; Registrasi PC)</option>
+              <option value="admin">Admin (Akses Penuh + Manajemen User)</option>
+            </select>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-light" onclick="closeAddUserModal()">Batal</button>
+          <button type="submit" class="btn btn-primary">
+            <i data-feather="plus"></i> Tambah User
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Edit User Modal (Admin / Teknisi Self) -->
   <div class="modal-backdrop hidden" id="editUserModal">
     <div class="modal-card">
       <div class="modal-header">
-        <h5>Edit User &amp; Reset Password</h5>
+        <h5 id="editUserModalTitle">Edit User &amp; Reset Password</h5>
         <button class="icon-close" onclick="closeEditUserModal()"><i data-feather="x"></i></button>
       </div>
       <form onsubmit="submitEditUser(event)">
         <div class="modal-body">
           <input type="hidden" id="editUserId" />
+          <div class="form-group">
+            <label>Foto Profil (otomatis tampil di header)</label>
+            <div style="display:flex;align-items:center;gap:12px;">
+              <div class="avatar avatar-preview" id="editUserAvatarPreview">U</div>
+              <div style="flex:1;">
+                <input type="file" id="editUserAvatarFile" class="form-control" accept="image/*" onchange="handleAvatarFileChange(event, 'edit')" />
+                <input type="hidden" id="editUserAvatarData" value="" />
+              </div>
+              <button type="button" class="btn btn-light btn-sm" onclick="clearAvatarPreview('edit')">Hapus</button>
+            </div>
+          </div>
           <div class="form-group">
             <label>Username</label>
             <input type="text" id="editUserUsername" class="form-control" readonly />
@@ -347,7 +470,7 @@
             <label>Nama Lengkap</label>
             <input type="text" id="editUserFullName" class="form-control" required />
           </div>
-          <div class="form-grid-2">
+          <div class="form-grid-2" id="editUserRoleRow">
             <div class="form-group">
               <label>Role</label>
               <select id="editUserRole" class="form-control">
@@ -363,7 +486,7 @@
               </select>
             </div>
           </div>
-          <div class="form-group">
+          <div class="form-group" id="editUserPasswordGroup">
             <label>Password Baru (kosongkan jika tidak ingin mengubah)</label>
             <input type="password" id="editUserPassword" class="form-control" placeholder="Minimal 6 karakter" minlength="6" />
           </div>
@@ -371,6 +494,43 @@
         <div class="modal-footer">
           <button type="button" class="btn btn-light" onclick="closeEditUserModal()">Batal</button>
           <button type="submit" class="btn btn-primary">Simpan Perubahan</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Reboot Access Point via SSH Modal -->
+  <div class="modal-backdrop hidden" id="rebootApModal">
+    <div class="modal-card" style="max-width:500px;">
+      <div class="modal-header">
+        <h5>Reboot Access Point via SSH (UniFi)</h5>
+        <button class="icon-close" onclick="closeRebootApModal()"><i data-feather="x"></i></button>
+      </div>
+      <form onsubmit="submitRebootAp(event)">
+        <div class="modal-body">
+          <input type="hidden" id="rebootApMac" />
+          <p class="text-muted" style="font-size:13px;margin-bottom:12px;" id="rebootApTargetInfo"></p>
+          <div class="form-grid-2">
+            <div class="form-group">
+              <label>Username SSH *</label>
+              <input type="text" id="rebootSshUser" class="form-control mono" placeholder="Contoh: ubnt" required autocomplete="off" />
+            </div>
+            <div class="form-group">
+              <label>Password SSH *</label>
+              <input type="password" id="rebootSshPass" class="form-control mono" placeholder="Password SSH" required autocomplete="new-password" />
+            </div>
+          </div>
+          <div class="form-group" style="display:flex;align-items:center;gap:8px;margin-bottom:10px;">
+            <input type="checkbox" id="rebootSaveCreds" checked style="width:16px;height:16px;cursor:pointer;" />
+            <label for="rebootSaveCreds" style="margin:0;cursor:pointer;font-weight:400;font-size:13px;">Simpan skema username &amp; password SSH ke perangkat ini</label>
+          </div>
+          <div class="code-block" style="font-size:12px;padding:10px 12px;">Perintah SSH yang dijalankan: <strong>reboot</strong> (standar restart UniFi AP)</div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-light" onclick="closeRebootApModal()">Batal</button>
+          <button type="submit" class="btn btn-primary" id="btnConfirmRebootAp">
+            <i data-feather="rotate-cw"></i> Reboot AP Sekarang
+          </button>
         </div>
       </form>
     </div>
@@ -483,6 +643,17 @@
           <div class="form-group" style="margin-bottom:0;">
             <label>Paksa / Sesuaikan Model (opsional)</label>
             <input type="text" id="scanForceModel" class="form-control" placeholder="Misal: UAP-AC-Pro (kosong=auto)" />
+          </div>
+        </div>
+
+        <div class="grid-2" style="margin-bottom:12px;">
+          <div class="form-group" style="margin-bottom:0;">
+            <label>Skema SSH Username Massal (AP UniFi — opsional)</label>
+            <input type="text" id="scanSshUser" class="form-control mono" placeholder="Contoh: ubnt" autocomplete="off" />
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>Skema SSH Password Massal (opsional)</label>
+            <input type="password" id="scanSshPass" class="form-control mono" placeholder="Password SSH" autocomplete="new-password" />
           </div>
         </div>
 
