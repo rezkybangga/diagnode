@@ -9,7 +9,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500;700&display=swap" rel="stylesheet" />
   <script src="https://unpkg.com/feather-icons"></script>
   <script src="https://cdn.jsdelivr.net/npm/apexcharts"></script>
-  <link rel="stylesheet" href="/assets/css/noble-light.css?v=20261223d" />
+  <link rel="stylesheet" href="/assets/css/noble-light.css?v=20261224a" />
 </head>
 <body>
   <!-- NobleUI Light Login Screen -->
@@ -112,13 +112,7 @@
             </a>
           </li>
 
-          <li class="nav-item nav-category">JARINGAN &amp; AGENT</li>
-          <li class="nav-item">
-            <a href="#" class="nav-link" data-view="network" onclick="navigate('network'); return false;">
-              <i class="link-icon" data-feather="globe"></i>
-              <span class="link-title">Blok IP &amp; MikroTik</span>
-            </a>
-          </li>
+          <li class="nav-item nav-category">AGENT</li>
           <li class="nav-item">
             <a href="#" class="nav-link" data-view="agent" onclick="navigate('agent'); return false;">
               <i class="link-icon" data-feather="cpu"></i>
@@ -268,14 +262,18 @@
               <input type="password" id="editSshPass" class="form-control mono" placeholder="Password SSH AP" autocomplete="new-password" />
             </div>
           </div>
-          <div class="form-grid-2">
+          <div class="grid-3">
             <div class="form-group" style="display:flex;align-items:center;gap:8px;padding-top:22px;">
               <input type="checkbox" id="editAutoRebootEnabled" style="width:16px;height:16px;cursor:pointer;" />
-              <label for="editAutoRebootEnabled" style="margin:0;cursor:pointer;font-weight:500;">Aktifkan Auto-Restart Terjadwal (AP)</label>
+              <label for="editAutoRebootEnabled" style="margin:0;cursor:pointer;font-weight:500;">Aktifkan Auto-Restart (AP)</label>
             </div>
             <div class="form-group">
-              <label>Interval Auto-Restart (hari sekali)</label>
+              <label>Interval (Hari Sekali)</label>
               <input type="number" id="editAutoRebootDays" class="form-control mono" min="1" max="365" value="7" />
+            </div>
+            <div class="form-group">
+              <label>Jam Restart (WIB)</label>
+              <input type="time" id="editAutoRebootTime" class="form-control mono" value="03:00" />
             </div>
           </div>
           <div class="form-group">
@@ -384,15 +382,9 @@
               </select>
             </div>
           </div>
-          <div class="form-grid-2">
-            <div class="form-group">
-              <label>Kode Singkat</label>
-              <input type="text" id="siteCode" class="form-control mono" placeholder="Contoh: FEB" />
-            </div>
-            <div class="form-group">
-              <label>Subnet Default (CIDR)</label>
-              <input type="text" id="siteSubnet" class="form-control mono" placeholder="10.10.10.0/24" />
-            </div>
+          <div class="form-group">
+            <label>Kode Singkat</label>
+            <input type="text" id="siteCode" class="form-control mono" placeholder="Contoh: FEB" />
           </div>
           <div class="form-group">
             <label>Deskripsi</label>
@@ -547,15 +539,17 @@
               </label>
               <span class="badge badge-neutral" id="rebootSchedBadge">Nonaktif</span>
             </div>
-            <div class="form-grid-2" style="margin-bottom:0;">
+            <div class="form-grid-2" style="margin-bottom:8px;">
               <div class="form-group" style="margin-bottom:0;">
-                <label>Restart Otomatis Setiap (Hari Sekali)</label>
+                <label>Restart Setiap (Hari Sekali)</label>
                 <input type="number" id="rebootAutoDays" class="form-control mono" min="1" max="365" value="7" />
               </div>
-              <div class="form-group" style="margin-bottom:0;display:flex;flex-direction:column;justify-content:flex-end;">
-                <div class="text-muted" style="font-size:11.5px;" id="rebootNextInfo">Aktifkan schedule &amp; klik Simpan Permanen agar AP auto-restart sesuai jadwal.</div>
+              <div class="form-group" style="margin-bottom:0;">
+                <label>Pada Jam (WIB)</label>
+                <input type="time" id="rebootAutoTime" class="form-control mono" value="03:00" />
               </div>
             </div>
+            <div class="text-muted" style="font-size:11.5px;" id="rebootNextInfo">Aktifkan schedule &amp; klik Simpan Permanen agar AP auto-restart sesuai jadwal.</div>
           </div>
 
           <div class="code-block" style="font-size:12px;padding:10px 12px;">Perintah SSH yang dijalankan: <strong>reboot</strong> (standar restart UniFi AP). Klik <strong>Simpan Permanen</strong> agar kredensial &amp; jadwal tersimpan tanpa perlu input ulang.</div>
@@ -747,6 +741,6 @@
   <!-- Toast Notification -->
   <div class="toast-container" id="toastContainer"></div>
 
-  <script src="/assets/js/app.js?v=20261223d"></script>
+  <script src="/assets/js/app.js?v=20261224a"></script>
 </body>
 </html>

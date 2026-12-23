@@ -1337,7 +1337,7 @@ function renderAccessPoints(root) {
       const triggerLbl = (d.probe_mode || 'ping').toUpperCase().replace('_', '+');
       const sshReady = d.ssh_username && d.ssh_username.trim() ? '<span class="badge badge-high" style="padding:1px 5px;font-size:10px;margin-left:3px;" title="SSH tersimpan permanen">SSH OK</span>' : '';
       const schedBadge = d.auto_reboot_enabled
-        ? `<span class="badge badge-medium" style="padding:1px 5px;font-size:10px;margin-left:3px;" title="Auto-Restart aktif setiap ${d.auto_reboot_interval_days || 7} hari">Auto-Reboot ${d.auto_reboot_interval_days || 7}h</span>`
+        ? `<span class="badge badge-medium" style="padding:1px 5px;font-size:10px;margin-left:3px;" title="Auto-Restart aktif setiap ${d.auto_reboot_interval_days || 7} hari jam ${esc(d.auto_reboot_time || '03:00')} WIB">Auto-Reboot ${d.auto_reboot_interval_days || 7}h @ ${esc(d.auto_reboot_time || '03:00')}</span>`
         : '';
       return `
         <tr>
@@ -2317,11 +2317,6 @@ function renderRegister(root) {
               </div>
             </div>
 
-            <div class="form-group">
-              <label>Blok Jaringan / Subnet CIDR *</label>
-              <input type="text" id="regSubnet" class="form-control mono" value="${esc(defaultCidr)}" required />
-            </div>
-
             ${
               !isPc
                 ? `<div class="form-grid-2">
@@ -2962,7 +2957,7 @@ async function submitRegisterDevice(e) {
     static_ip: document.getElementById('regIp').value,
     department: document.getElementById('regDept').value,
     location: document.getElementById('regLoc').value,
-    network_block: document.getElementById('regSubnet').value,
+    network_block: document.getElementById('regSubnet')?.value || state.networks[0]?.cidr || '',
     notes: document.getElementById('regNotes').value,
     probe_mode: document.getElementById('regProbeMode')?.value || 'ping',
     snmp_community: document.getElementById('regSnmpComm')?.value || 'public',
@@ -3011,8 +3006,10 @@ function openEditModal(mac) {
   document.getElementById('editSshPass').value = d.ssh_password || '';
   const editAutoEn = document.getElementById('editAutoRebootEnabled');
   const editAutoDays = document.getElementById('editAutoRebootDays');
+  const editAutoTime = document.getElementById('editAutoRebootTime');
   if (editAutoEn) editAutoEn.checked = Boolean(d.auto_reboot_enabled);
   if (editAutoDays) editAutoDays.value = d.auto_reboot_interval_days || 7;
+  if (editAutoTime) editAutoTime.value = d.auto_reboot_time || '03:00';
   document.getElementById('editNotes').value = d.notes || '';
   document.getElementById('editModal').classList.remove('hidden');
 }
@@ -3021,11 +3018,15 @@ function openEditModal(mac) {
 function toggleAutoRebootDaysInput() {
   const enabled = Boolean(document.getElementById('rebootAutoEnabled')?.checked);
   const daysEl = document.getElementById('rebootAutoDays');
+  const timeEl = document.getElementById('rebootAutoTime');
   const badgeEl = document.getElementById('rebootSchedBadge');
   if (daysEl) daysEl.disabled = !enabled;
+  if (timeEl) timeEl.disabled = !enabled;
   if (badgeEl) {
     badgeEl.className = enabled ? 'badge badge-high' : 'badge badge-neutral';
-    badgeEl.textContent = enabled ? `Aktif (Tiap ${daysEl?.value || 7} hari)` : 'Nonaktif';
+    badgeEl.textContent = enabled
+      ? `Aktif (Tiap ${daysEl?.value || 7} hari @ ${timeEl?.value || '03:00'} WIB)`
+      : 'Nonaktif';
   }
 }
 
@@ -3039,21 +3040,24 @@ function openRebootApModal(mac) {
   document.getElementById('rebootSshPass').value = d.ssh_password || '';
   const enEl = document.getElementById('rebootAutoEnabled');
   const daysEl = document.getElementById('rebootAutoDays');
+  const timeEl = document.getElementById('rebootAutoTime');
   const nextEl = document.getElementById('rebootNextInfo');
   if (enEl) enEl.checked = Boolean(d.auto_reboot_enabled);
   if (daysEl) {
     daysEl.value = d.auto_reboot_interval_days || 7;
     daysEl.oninput = toggleAutoRebootDaysInput;
   }
+  if (timeEl) {
+    timeEl.value = d.auto_reboot_time || '03:00';
+    timeEl.oninput = toggleAutoRebootDaysInput;
+  }
   toggleAutoRebootDaysInput();
   if (nextEl) {
-    if (d.auto_reboot_enabled && d.last_auto_reboot_at) {
-      const nextMs = new Date(d.last_auto_reboot_at).getTime() + (d.auto_reboot_interval_days || 7) * 86400000;
-      nextEl.textContent = `Jadwal berikutnya: ${new Date(nextMs).toLocaleString('id-ID')}`;
-    } else if (d.auto_reboot_enabled) {
-      nextEl.textContent = `Aktif — akan auto-restart setiap ${d.auto_reboot_interval_days || 7} hari.`;
+    const tStr = d.auto_reboot_time || '03:00';
+    if (d.auto_reboot_enabled) {
+      nextEl.textContent = `Aktif — auto-restart setiap ${d.auto_reboot_interval_days || 7} hari sekali pada jam ${tStr} WIB.${d.last_auto_reboot_at ? ` Terakhir: ${new Date(d.last_auto_reboot_at).toLocaleString('id-ID')}` : ''}`;
     } else {
-      nextEl.textContent = 'Aktifkan schedule & klik Simpan Permanen agar AP auto-restart sesuai jadwal.';
+      nextEl.textContent = 'Aktifkan schedule, pilih interval hari & jam (WIB), lalu klik Simpan Permanen.';
     }
   }
   document.getElementById('rebootApModal').classList.remove('hidden');
@@ -3070,6 +3074,7 @@ async function saveRebootApPermanent() {
   const ssh_password = document.getElementById('rebootSshPass').value;
   const auto_reboot_enabled = Boolean(document.getElementById('rebootAutoEnabled')?.checked);
   const auto_reboot_interval_days = Math.max(1, Math.min(365, parseInt(document.getElementById('rebootAutoDays')?.value || '7', 10) || 7));
+  const auto_reboot_time = document.getElementById('rebootAutoTime')?.value || '03:00';
 
   if (!ssh_username || !ssh_password) {
     showToast('Username & Password SSH wajib diisi sebelum disimpan permanen.', 'error');
@@ -3087,11 +3092,12 @@ async function saveRebootApPermanent() {
         ssh_password,
         auto_reboot_enabled,
         auto_reboot_interval_days,
+        auto_reboot_time,
       }),
     });
     showToast(
       auto_reboot_enabled
-        ? `SSH & Auto-Restart tiap ${auto_reboot_interval_days} hari disimpan permanen!`
+        ? `SSH & Auto-Restart tiap ${auto_reboot_interval_days} hari jam ${auto_reboot_time} WIB disimpan permanen!`
         : 'Username & Password SSH disimpan permanen!',
       'success'
     );
@@ -3111,6 +3117,7 @@ async function submitRebootAp(e) {
   const ssh_password = document.getElementById('rebootSshPass').value;
   const auto_reboot_enabled = Boolean(document.getElementById('rebootAutoEnabled')?.checked);
   const auto_reboot_interval_days = Math.max(1, Math.min(365, parseInt(document.getElementById('rebootAutoDays')?.value || '7', 10) || 7));
+  const auto_reboot_time = document.getElementById('rebootAutoTime')?.value || '03:00';
   const btn = document.getElementById('btnConfirmRebootAp');
   btn.disabled = true;
   try {
@@ -3124,6 +3131,7 @@ async function submitRebootAp(e) {
         save_credentials: true,
         auto_reboot_enabled,
         auto_reboot_interval_days,
+        auto_reboot_time,
       }),
     });
     closeRebootApModal();
@@ -3613,7 +3621,6 @@ function renderSites(root) {
             </div>
             <h4 style="font-size:16px;font-weight:600;margin-bottom:4px;">${esc(s.name)}</h4>
             <p class="text-muted" style="font-size:12.5px;margin-bottom:12px;">${esc(s.description || 'Tidak ada deskripsi')}</p>
-            <div class="spec-row"><span class="spec-key">Subnet Default</span><span class="spec-val mono">${esc(s.default_subnet || '-')}</span></div>
             <div class="spec-row"><span class="spec-key">Total Perangkat</span><span class="spec-val"><strong>${devs.length}</strong> unit</span></div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 14px;">
               <span class="power-badge on"><span class="power-dot"></span> ${upCount} UP</span>
@@ -3653,11 +3660,9 @@ function renderSites(root) {
 }
 
 function openAddSiteModal() {
-  const defaultCidr = state.networks[0]?.cidr || '10.10.10.0/24';
   document.getElementById('siteName').value = '';
   document.getElementById('siteCategory').value = 'Fakultas';
   document.getElementById('siteCode').value = '';
-  document.getElementById('siteSubnet').value = defaultCidr;
   document.getElementById('siteDesc').value = '';
   document.getElementById('addSiteModal').classList.remove('hidden');
   if (window.feather) feather.replace();
@@ -3673,7 +3678,7 @@ async function submitAddSite(e) {
     name: document.getElementById('siteName').value.trim(),
     category: document.getElementById('siteCategory').value,
     code: document.getElementById('siteCode').value.trim(),
-    default_subnet: document.getElementById('siteSubnet').value.trim(),
+    default_subnet: '',
     description: document.getElementById('siteDesc').value.trim(),
   };
   try {
@@ -3722,6 +3727,7 @@ async function submitEditDevice(e) {
     ssh_password: document.getElementById('editSshPass')?.value || null,
     auto_reboot_enabled: Boolean(document.getElementById('editAutoRebootEnabled')?.checked),
     auto_reboot_interval_days: Math.max(1, Math.min(365, parseInt(document.getElementById('editAutoRebootDays')?.value || '7', 10) || 7)),
+    auto_reboot_time: document.getElementById('editAutoRebootTime')?.value || '03:00',
     notes: document.getElementById('editNotes').value,
   };
   try {

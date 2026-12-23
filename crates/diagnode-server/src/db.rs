@@ -160,6 +160,10 @@ impl Database {
             [],
         );
         let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN auto_reboot_time TEXT NOT NULL DEFAULT '03:00'",
+            [],
+        );
+        let _ = conn.execute(
             "ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''",
             [],
         );
@@ -298,16 +302,16 @@ impl Database {
             req.snmp_community.trim()
         };
         let auto_days = req.auto_reboot_interval_days.clamp(1, 365);
-        let last_auto_ts: Option<String> = if req.auto_reboot_enabled {
-            Some(now.to_rfc3339())
+        let auto_time = if req.auto_reboot_time.trim().is_empty() {
+            "03:00"
         } else {
-            None
+            req.auto_reboot_time.trim()
         };
         conn.execute(
             "INSERT INTO devices (
                 id, mac_address, static_ip, operator_name, department, location,
                 device_type, network_block, notes, probe_mode, snmp_community, device_model,
-                ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at, created_at
+                ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, auto_reboot_time, created_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 id,
@@ -326,7 +330,7 @@ impl Database {
                 req.ssh_password.trim(),
                 if req.auto_reboot_enabled { 1 } else { 0 },
                 auto_days as i64,
-                last_auto_ts,
+                auto_time,
                 now.to_rfc3339()
             ],
         )
@@ -417,15 +421,12 @@ impl Database {
             .auto_reboot_interval_days
             .unwrap_or(existing.auto_reboot_interval_days)
             .clamp(1, 365);
-        // When newly enabling auto-reboot and no previous timestamp exists, anchor schedule from now
-        let last_auto_reboot_str: Option<String> = if auto_reboot_enabled {
-            existing
-                .last_auto_reboot_at
-                .map(|dt| dt.to_rfc3339())
-                .or_else(|| Some(Utc::now().to_rfc3339()))
-        } else {
-            existing.last_auto_reboot_at.map(|dt| dt.to_rfc3339())
-        };
+        let auto_reboot_time = req
+            .auto_reboot_time
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.auto_reboot_time);
 
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -444,7 +445,7 @@ impl Database {
                 ssh_password = ?12,
                 auto_reboot_enabled = ?13,
                 auto_reboot_interval_days = ?14,
-                last_auto_reboot_at = ?15
+                auto_reboot_time = ?15
              WHERE mac_address = ?16",
             params![
                 static_ip,
@@ -461,7 +462,7 @@ impl Database {
                 ssh_password,
                 if auto_reboot_enabled { 1 } else { 0 },
                 auto_reboot_interval_days as i64,
-                last_auto_reboot_str,
+                auto_reboot_time,
                 mac
             ],
         )
@@ -988,6 +989,7 @@ impl Database {
                     },
                     auto_reboot_enabled: None,
                     auto_reboot_interval_days: None,
+                    auto_reboot_time: None,
                 };
                 if let Ok(dev) = self.update_device(&mac, &upd) {
                     results.push(dev);
@@ -1009,6 +1011,7 @@ impl Database {
                     ssh_password: req.ssh_password.clone(),
                     auto_reboot_enabled: false,
                     auto_reboot_interval_days: 7,
+                    auto_reboot_time: "03:00".to_string(),
                 };
                 if let Ok(dev) = self.register_device(&reg) {
                     results.push(dev);
@@ -1026,7 +1029,7 @@ impl Database {
             "SELECT id, mac_address, static_ip, last_reported_ip, operator_name, department,
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
                     latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model,
-                    ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at
+                    ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at, auto_reboot_time
              FROM devices WHERE mac_address = ?1",
         )?;
         stmt.query_row(params![mac], |row| Self::map_device_row(row, &networks))
@@ -1040,7 +1043,7 @@ impl Database {
             "SELECT id, mac_address, static_ip, last_reported_ip, operator_name, department,
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
                     latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model,
-                    ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at
+                    ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at, auto_reboot_time
              FROM devices ORDER BY adopted ASC, department ASC, operator_name ASC",
         )?;
         let rows = stmt.query_map([], |row| Self::map_device_row(row, &networks))?;
@@ -1217,6 +1220,10 @@ impl Database {
         let last_auto_reboot_at: Option<DateTime<Utc>> = row
             .get::<_, Option<String>>(23)?
             .and_then(|s| DateTime::parse_from_rfc3339(&s).ok().map(|dt| dt.with_timezone(&Utc)));
+        let auto_reboot_time: String = row
+            .get::<_, Option<String>>(24)?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "03:00".to_string());
 
         let last_seen = last_seen_str.and_then(|s| {
             DateTime::parse_from_rfc3339(&s)
@@ -1285,6 +1292,7 @@ impl Database {
             ssh_password,
             auto_reboot_enabled,
             auto_reboot_interval_days,
+            auto_reboot_time,
             last_auto_reboot_at,
             down_mute_note,
             adopted: adopted_i != 0,

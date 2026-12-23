@@ -200,15 +200,18 @@ async fn main() {
         });
     }
 
-    // Background 60-second Auto-Reboot Scheduler for Access Points with schedule enabled
+    // Background 60-second Auto-Reboot Scheduler for Access Points (checks interval days + HH:MM WIB)
     {
+        use chrono::Timelike;
         let sched_db = db.clone();
         let sched_tx = events_tx.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
+            let wib = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
             loop {
                 interval.tick().await;
                 let now = chrono::Utc::now();
+                let now_wib = now.with_timezone(&wib);
                 let scheduled_aps: Vec<DeviceRecord> = sched_db
                     .list_devices()
                     .unwrap_or_default()
@@ -223,12 +226,20 @@ async fn main() {
                     .collect();
 
                 for ap in scheduled_aps {
+                    let mut parts = ap.auto_reboot_time.trim().split(':');
+                    let target_h: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(3).min(23);
+                    let target_m: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0).min(59);
+
+                    if now_wib.hour() != target_h || now_wib.minute() != target_m {
+                        continue;
+                    }
+
                     let due = match ap.last_auto_reboot_at {
                         Some(last) => {
                             let elapsed = now - last;
-                            elapsed >= chrono::Duration::days(ap.auto_reboot_interval_days as i64)
+                            elapsed >= chrono::Duration::hours((ap.auto_reboot_interval_days as i64) * 24 - 1)
                         }
-                        None => false,
+                        None => true,
                     };
                     if !due {
                         continue;
@@ -250,6 +261,7 @@ async fn main() {
                     let user_c = ap.ssh_username.trim().to_string();
                     let pass_c = ap.ssh_password.clone();
                     let days = ap.auto_reboot_interval_days;
+                    let time_lbl = format!("{:02}:{:02}", target_h, target_m);
                     // Mark timestamp before running to avoid duplicate triggers within the same cycle
                     let _ = db_c.mark_auto_rebooted(&mac_c);
                     tokio::spawn(async move {
@@ -268,8 +280,8 @@ async fn main() {
                                     "INFO",
                                     "SSH",
                                     &format!(
-                                        "Auto-Reboot terjadwal (setiap {} hari) berhasil dikirim ke {} ({})",
-                                        days, name_c, ip_str
+                                        "Auto-Reboot terjadwal (setiap {} hari jam {} WIB) berhasil dikirim ke {} ({})",
+                                        days, time_lbl, name_c, ip_str
                                     ),
                                 );
                                 let _ = tx_c.send(
@@ -287,8 +299,8 @@ async fn main() {
                                     "ERROR",
                                     "SSH",
                                     &format!(
-                                        "Auto-Reboot terjadwal (setiap {} hari) gagal ke {} ({}): {}",
-                                        days, name_c, ip_str, err
+                                        "Auto-Reboot terjadwal (setiap {} hari jam {} WIB) gagal ke {} ({}): {}",
+                                        days, time_lbl, name_c, ip_str, err
                                     ),
                                 );
                             }
@@ -1662,7 +1674,11 @@ async fn api_reboot_device(
         );
     }
 
-    if req.save_credentials || req.auto_reboot_enabled.is_some() || req.auto_reboot_interval_days.is_some() {
+    if req.save_credentials
+        || req.auto_reboot_enabled.is_some()
+        || req.auto_reboot_interval_days.is_some()
+        || req.auto_reboot_time.is_some()
+    {
         let upd = UpdateDeviceRequest {
             static_ip: None,
             operator_name: None,
@@ -1678,6 +1694,7 @@ async fn api_reboot_device(
             ssh_password: if req.save_credentials { Some(ssh_pass.clone()) } else { None },
             auto_reboot_enabled: req.auto_reboot_enabled,
             auto_reboot_interval_days: req.auto_reboot_interval_days,
+            auto_reboot_time: req.auto_reboot_time.clone(),
         };
         let _ = state.db.update_device(&device.mac_address, &upd);
     }

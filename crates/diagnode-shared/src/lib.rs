@@ -133,6 +133,8 @@ pub struct RegisterDeviceRequest {
     pub auto_reboot_enabled: bool,
     #[serde(default = "default_auto_reboot_days")]
     pub auto_reboot_interval_days: u32,
+    #[serde(default = "default_auto_reboot_time")]
+    pub auto_reboot_time: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +153,7 @@ pub struct UpdateDeviceRequest {
     pub ssh_password: Option<String>,
     pub auto_reboot_enabled: Option<bool>,
     pub auto_reboot_interval_days: Option<u32>,
+    pub auto_reboot_time: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +168,8 @@ pub struct RebootDeviceRequest {
     pub auto_reboot_enabled: Option<bool>,
     #[serde(default)]
     pub auto_reboot_interval_days: Option<u32>,
+    #[serde(default)]
+    pub auto_reboot_time: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +248,10 @@ fn default_snmp_community() -> String {
 
 fn default_auto_reboot_days() -> u32 {
     7
+}
+
+fn default_auto_reboot_time() -> String {
+    "03:00".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -534,6 +543,8 @@ pub struct DeviceRecord {
     pub auto_reboot_enabled: bool,
     #[serde(default = "default_auto_reboot_days")]
     pub auto_reboot_interval_days: u32,
+    #[serde(default = "default_auto_reboot_time")]
+    pub auto_reboot_time: String,
     #[serde(default)]
     pub last_auto_reboot_at: Option<DateTime<Utc>>,
     #[serde(default)]
