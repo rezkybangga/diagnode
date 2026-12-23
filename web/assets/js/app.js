@@ -17,6 +17,7 @@ const state = {
   filterCategory: 'all',
   filterType: 'all',
   filterInfraType: 'all',
+  filterSiteCategory: 'all',
   filterDept: 'all',
   filterOnline: 'all',
   agentPlatformTab: 'windows',
@@ -646,6 +647,25 @@ function handleGlobalSearch(val) {
   }
 }
 
+function getSiteCategoryForDevice(d) {
+  const found = state.sites.find((s) => s.name === d.department);
+  return found?.category || '';
+}
+
+function getAllSiteCategories() {
+  return [...new Set(state.sites.map((s) => s.category).filter(Boolean))].sort();
+}
+
+function resetDeviceFilters() {
+  state.filterCategory = 'all';
+  state.filterOnline = 'all';
+  state.filterType = 'all';
+  state.filterInfraType = 'all';
+  state.filterSiteCategory = 'all';
+  state.filterDept = 'all';
+  renderCurrentView();
+}
+
 function filteredDevices(extraOnlyAlerts = false) {
   return state.devices.filter((d) => {
     if (extraOnlyAlerts) {
@@ -656,6 +676,7 @@ function filteredDevices(extraOnlyAlerts = false) {
       if ((d.overall_health?.category || 'pending') !== state.filterCategory) return false;
     }
     if (state.filterType !== 'all' && d.device_type !== state.filterType) return false;
+    if (state.filterSiteCategory !== 'all' && getSiteCategoryForDevice(d) !== state.filterSiteCategory) return false;
     if (state.filterDept !== 'all' && d.department !== state.filterDept) return false;
     if (state.filterOnline === 'on' && !d.online) return false;
     if (state.filterOnline === 'off' && d.online) return false;
@@ -1156,10 +1177,17 @@ function renderDevices(root) {
             <option value="laptop" ${state.filterType === 'laptop' ? 'selected' : ''}>Laptop</option>
           </select>
 
-          <select class="form-control" style="max-width:260px;" onchange="state.filterDept=this.value; renderCurrentView();">
+          <select class="form-control" style="max-width:190px;" onchange="state.filterSiteCategory=this.value; state.filterDept='all'; renderCurrentView();">
+            <option value="all" ${state.filterSiteCategory === 'all' ? 'selected' : ''}>Semua Kategori Site</option>
+            ${getAllSiteCategories().map((cat) => `<option value="${esc(cat)}" ${state.filterSiteCategory === cat ? 'selected' : ''}>${esc(cat)}</option>`).join('')}
+          </select>
+
+          <select class="form-control" style="max-width:240px;" onchange="state.filterDept=this.value; renderCurrentView();">
             <option value="all">Semua Site / Group</option>
             ${siteNames.map((dep) => `<option value="${esc(dep)}" ${state.filterDept === dep ? 'selected' : ''}>${esc(dep)}</option>`).join('')}
           </select>
+
+          <button type="button" class="btn btn-light btn-sm" onclick="resetDeviceFilters()">Reset</button>
         </div>
 
         ${renderDeviceTableHtml(list)}
@@ -1170,10 +1198,19 @@ function renderDevices(root) {
 
 // -------------------- View: Access Point (UniFi & lainnya) --------------------
 function renderAccessPoints(root) {
+  const siteCats = getAllSiteCategories();
   const siteNames = [
-    ...new Set([...state.sites.map((s) => s.name), ...state.devices.map((d) => d.department)]),
+    ...new Set([
+      ...state.sites
+        .filter((s) => state.filterSiteCategory === 'all' || s.category === state.filterSiteCategory)
+        .map((s) => s.name),
+      ...state.devices
+        .filter((d) => d.device_type === 'access_point' && (state.filterSiteCategory === 'all' || getSiteCategoryForDevice(d) === state.filterSiteCategory))
+        .map((d) => d.department),
+    ]),
   ].filter(Boolean).sort();
 
+  const totalAp = state.devices.filter((d) => d.device_type === 'access_point').length;
   const list = state.devices.filter((d) => {
     if (d.device_type !== 'access_point') return false;
     if (state.filterCategory !== 'all') {
@@ -1181,6 +1218,7 @@ function renderAccessPoints(root) {
     }
     if (state.filterOnline === 'on' && !d.online) return false;
     if (state.filterOnline === 'off' && d.online) return false;
+    if (state.filterSiteCategory !== 'all' && getSiteCategoryForDevice(d) !== state.filterSiteCategory) return false;
     if (state.filterDept !== 'all' && d.department !== state.filterDept) return false;
     if (state.searchQuery) {
       const hay = `${d.operator_name} ${d.mac_address} ${d.static_ip} ${d.department} ${d.location} ${d.notes} ${d.device_model || ''}`.toLowerCase();
@@ -1276,10 +1314,18 @@ function renderAccessPoints(root) {
             <option value="off" ${state.filterOnline === 'off' ? 'selected' : ''}>DOWN (Putus / Offline)</option>
           </select>
 
-          <select class="form-control" style="max-width:260px;" onchange="state.filterDept=this.value; renderCurrentView();">
+          <select class="form-control" style="max-width:190px;" onchange="state.filterSiteCategory=this.value; state.filterDept='all'; renderCurrentView();">
+            <option value="all" ${state.filterSiteCategory === 'all' ? 'selected' : ''}>Semua Kategori Site</option>
+            ${siteCats.map((cat) => `<option value="${esc(cat)}" ${state.filterSiteCategory === cat ? 'selected' : ''}>${esc(cat)}</option>`).join('')}
+          </select>
+
+          <select class="form-control" style="max-width:240px;" onchange="state.filterDept=this.value; renderCurrentView();">
             <option value="all">Semua Site / Group</option>
             ${siteNames.map((dep) => `<option value="${esc(dep)}" ${state.filterDept === dep ? 'selected' : ''}>${esc(dep)}</option>`).join('')}
           </select>
+
+          <button type="button" class="btn btn-light btn-sm" onclick="resetDeviceFilters()">Reset</button>
+          <span class="badge badge-neutral ms-auto">Tampil ${list.length} / ${totalAp} AP</span>
         </div>
 
         ${
@@ -1313,10 +1359,19 @@ function renderAccessPoints(root) {
 
 // -------------------- View: Switch Manage & Router (MikroTik, Cisco, dll.) --------------------
 function renderNetworkDevices(root) {
+  const siteCats = getAllSiteCategories();
   const siteNames = [
-    ...new Set([...state.sites.map((s) => s.name), ...state.devices.map((d) => d.department)]),
+    ...new Set([
+      ...state.sites
+        .filter((s) => state.filterSiteCategory === 'all' || s.category === state.filterSiteCategory)
+        .map((s) => s.name),
+      ...state.devices
+        .filter((d) => (d.device_type === 'switch_manage' || d.device_type === 'router') && (state.filterSiteCategory === 'all' || getSiteCategoryForDevice(d) === state.filterSiteCategory))
+        .map((d) => d.department),
+    ]),
   ].filter(Boolean).sort();
 
+  const totalNet = state.devices.filter((d) => d.device_type === 'switch_manage' || d.device_type === 'router').length;
   const list = state.devices.filter((d) => {
     if (d.device_type !== 'switch_manage' && d.device_type !== 'router') return false;
     if (state.filterInfraType !== 'all' && d.device_type !== state.filterInfraType) return false;
@@ -1325,6 +1380,7 @@ function renderNetworkDevices(root) {
     }
     if (state.filterOnline === 'on' && !d.online) return false;
     if (state.filterOnline === 'off' && d.online) return false;
+    if (state.filterSiteCategory !== 'all' && getSiteCategoryForDevice(d) !== state.filterSiteCategory) return false;
     if (state.filterDept !== 'all' && d.department !== state.filterDept) return false;
     if (state.searchQuery) {
       const hay = `${d.operator_name} ${d.mac_address} ${d.static_ip} ${d.department} ${d.location} ${d.notes} ${d.device_model || ''}`.toLowerCase();
@@ -1430,10 +1486,18 @@ function renderNetworkDevices(root) {
             <option value="router" ${state.filterInfraType === 'router' ? 'selected' : ''}>Router</option>
           </select>
 
-          <select class="form-control" style="max-width:260px;" onchange="state.filterDept=this.value; renderCurrentView();">
+          <select class="form-control" style="max-width:190px;" onchange="state.filterSiteCategory=this.value; state.filterDept='all'; renderCurrentView();">
+            <option value="all" ${state.filterSiteCategory === 'all' ? 'selected' : ''}>Semua Kategori Site</option>
+            ${siteCats.map((cat) => `<option value="${esc(cat)}" ${state.filterSiteCategory === cat ? 'selected' : ''}>${esc(cat)}</option>`).join('')}
+          </select>
+
+          <select class="form-control" style="max-width:240px;" onchange="state.filterDept=this.value; renderCurrentView();">
             <option value="all">Semua Site / Group</option>
             ${siteNames.map((dep) => `<option value="${esc(dep)}" ${state.filterDept === dep ? 'selected' : ''}>${esc(dep)}</option>`).join('')}
           </select>
+
+          <button type="button" class="btn btn-light btn-sm" onclick="resetDeviceFilters()">Reset</button>
+          <span class="badge badge-neutral ms-auto">Tampil ${list.length} / ${totalNet} Unit</span>
         </div>
 
         ${
