@@ -480,6 +480,7 @@ pub fn build_infra_telemetry(
             detail,
         }),
         security_diag: None,
+        recovery_diag: None,
     }
 }
 
@@ -699,6 +700,7 @@ fn build_profile_payload(
             }),
             infra_diag: None,
             security_diag: None,
+        recovery_diag: None,
         },
         "medium_pc" => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -930,6 +932,7 @@ fn build_profile_payload(
             }),
             infra_diag: None,
             security_diag: None,
+        recovery_diag: None,
         },
         "medium_laptop" => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -1112,6 +1115,7 @@ fn build_profile_payload(
             }),
             infra_diag: None,
             security_diag: None,
+        recovery_diag: None,
         },
         "low_pc" => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -1328,6 +1332,7 @@ fn build_profile_payload(
             }),
             infra_diag: None,
             security_diag: None,
+        recovery_diag: None,
         },
         "emergency_pc" => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -1512,6 +1517,7 @@ fn build_profile_payload(
             }),
             infra_diag: None,
             security_diag: None,
+        recovery_diag: None,
         },
         _ => TelemetryPayload {
             mac_address: mac.to_string(),
@@ -1797,6 +1803,7 @@ fn build_profile_payload(
             }),
             infra_diag: None,
             security_diag: None,
+        recovery_diag: None,
         },
     }
 }

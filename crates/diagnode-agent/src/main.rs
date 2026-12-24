@@ -91,6 +91,12 @@ async fn main() {
                             collectors::apply_shield_instructions(&shield_cfg);
                         }
                     }
+                    if let Some(rec_val) = body.get("recovery_task").filter(|v| !v.is_null()) {
+                        if let Ok(rec_task) = serde_json::from_value::<diagnode_shared::AgentRecoveryTask>(rec_val.clone()) {
+                            info!("Menerima perintah Data Recovery dari server: action={}", rec_task.action);
+                            collectors::execute_recovery_task(rec_task);
+                        }
+                    }
                 }
                 Ok(resp) => {
                     let status = resp.status();

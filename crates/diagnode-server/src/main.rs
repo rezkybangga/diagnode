@@ -14,11 +14,11 @@ use axum::{
 };
 use db::Database;
 use diagnode_shared::{
-    AdoptDeviceRequest, BulkAdoptRequest, CreateNetworkConfigRequest, CreateSiteGroupRequest,
-    CreateUserRequest, DeviceRecord, DeviceShieldRequest, DownMuteNoteRequest, LoginRequest,
-    PingResult, RebootDeviceRequest, RegisterDeviceRequest, ScanNetworkRequest, ScannedHost,
-    TelemetryPayload, UpdateDeviceRequest, UpdateShieldConfigRequest, UpdateUserRequest, UserInfo,
-    UserRole,
+    AdoptDeviceRequest, AgentRecoveryTask, BulkAdoptRequest, CreateNetworkConfigRequest,
+    CreateSiteGroupRequest, CreateUserRequest, DeviceRecord, DeviceShieldRequest,
+    DownMuteNoteRequest, LoginRequest, PingResult, RebootDeviceRequest, RegisterDeviceRequest,
+    ScanNetworkRequest, ScannedHost, TelemetryPayload, UpdateDeviceRequest,
+    UpdateShieldConfigRequest, UpdateUserRequest, UserInfo, UserRole,
 };
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
@@ -342,6 +342,7 @@ async fn main() {
         .route("/devices/:mac/reboot", post(api_reboot_device))
         .route("/devices/:mac/shield", post(api_set_device_shield))
         .route("/devices/:mac/scan", post(api_request_device_scan))
+        .route("/devices/:mac/recovery", post(api_trigger_device_recovery))
         .route("/devices/:mac/simulate", post(api_simulate_device))
         .route("/shield/config", get(api_get_shield_config).put(api_update_shield_config))
         .route("/shield/apply-all", post(api_shield_apply_all))
@@ -1544,6 +1545,7 @@ async fn api_ingest_telemetry(
     match state.db.ingest_telemetry(payload) {
         Ok((device, health)) => {
             let shield = state.db.build_and_consume_agent_shield(&device.mac_address);
+            let recovery_task = state.db.consume_agent_recovery_task(&device.mac_address);
             let _ = state.events_tx.send(
                 serde_json::json!({
                     "type": "telemetry",
@@ -1560,7 +1562,8 @@ async fn api_ingest_telemetry(
                 "ip_mismatch": device.ip_mismatch,
                 "in_allowed_subnet": device.in_allowed_subnet,
                 "overall_health": health,
-                "shield": shield
+                "shield": shield,
+                "recovery_task": recovery_task
             }))
             .into_response()
         }
@@ -1630,6 +1633,28 @@ async fn api_request_device_scan(
         Ok(device) => {
             let _ = state.events_tx.send(
                 serde_json::json!({ "type": "scan_requested", "mac": device.mac_address }).to_string(),
+            );
+            Json(device).into_response()
+        }
+        Err(msg) => err_response(StatusCode::BAD_REQUEST, msg),
+    }
+}
+
+async fn api_trigger_device_recovery(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Path(mac): Path<String>,
+    Json(task): Json<AgentRecoveryTask>,
+) -> Response {
+    match state.db.request_device_recovery(&mac, &task) {
+        Ok(device) => {
+            let _ = state.events_tx.send(
+                serde_json::json!({
+                    "type": "recovery_requested",
+                    "mac": device.mac_address,
+                    "action": task.action
+                })
+                .to_string(),
             );
             Json(device).into_response()
         }

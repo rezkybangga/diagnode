@@ -4,7 +4,7 @@ use argon2::{
 };
 use chrono::{DateTime, Duration, Utc};
 use diagnode_shared::{
-    evaluate_overall_health, ip_in_cidr, normalize_mac, AdoptDeviceRequest,
+    evaluate_overall_health, ip_in_cidr, normalize_mac, AdoptDeviceRequest, AgentRecoveryTask,
     AgentShieldInstructions, BulkAdoptRequest, CreateNetworkConfigRequest, CreateSiteGroupRequest,
     CreateUserRequest, DashboardStats, DeviceLogEntry, DeviceRecord, DeviceShieldRequest,
     DeviceType, GlobalLogEntry, HealthCategory, LoginResponse, NetworkConfig,
@@ -186,6 +186,10 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE devices ADD COLUMN pending_scan INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE devices ADD COLUMN pending_recovery_json TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute(
@@ -1114,7 +1118,7 @@ impl Database {
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
                     latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model,
                     ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at, auto_reboot_time,
-                    status_changed_at, shield_adblock, shield_defender_guard, pending_scan
+                    status_changed_at, shield_adblock, shield_defender_guard, pending_scan, pending_recovery_json
              FROM devices WHERE mac_address = ?1",
         )?;
         stmt.query_row(params![mac], |row| Self::map_device_row(row, &networks))
@@ -1129,7 +1133,7 @@ impl Database {
                     location, device_type, network_block, notes, adopted, last_seen, created_at,
                     latest_telemetry_json, latest_health_json, probe_mode, snmp_community, down_mute_note, device_model,
                     ssh_username, ssh_password, auto_reboot_enabled, auto_reboot_interval_days, last_auto_reboot_at, auto_reboot_time,
-                    status_changed_at, shield_adblock, shield_defender_guard, pending_scan
+                    status_changed_at, shield_adblock, shield_defender_guard, pending_scan, pending_recovery_json
              FROM devices ORDER BY adopted ASC, department ASC, operator_name ASC",
         )?;
         let rows = stmt.query_map([], |row| Self::map_device_row(row, &networks))?;
@@ -1316,6 +1320,11 @@ impl Database {
         let shield_adblock: bool = row.get::<_, Option<i64>>(26)?.unwrap_or(0) != 0;
         let shield_defender_guard: bool = row.get::<_, Option<i64>>(27)?.unwrap_or(0) != 0;
         let pending_scan: bool = row.get::<_, Option<i64>>(28)?.unwrap_or(0) != 0;
+        let pending_recovery_json: String = row.get::<_, Option<String>>(29)?.unwrap_or_default();
+        let pending_recovery_action: String = serde_json::from_str::<AgentRecoveryTask>(&pending_recovery_json)
+            .ok()
+            .map(|t| t.action)
+            .unwrap_or_default();
 
         let last_seen = last_seen_str.and_then(|s| {
             DateTime::parse_from_rfc3339(&s)
@@ -1389,6 +1398,7 @@ impl Database {
             shield_adblock,
             shield_defender_guard,
             pending_scan,
+            pending_recovery_action,
             down_mute_note,
             adopted: adopted_i != 0,
             online,
@@ -1641,6 +1651,67 @@ impl Database {
         self.get_device_by_mac(&mac)
             .map_err(|e| e.to_string())?
             .ok_or_else(|| "Perangkat tidak ditemukan".to_string())
+    }
+
+    pub fn request_device_recovery(
+        &self,
+        mac_raw: &str,
+        task: &AgentRecoveryTask,
+    ) -> Result<DeviceRecord, String> {
+        let mac = normalize_mac(mac_raw);
+        let valid_action = matches!(
+            task.action.as_str(),
+            "scan" | "restore_recycle" | "restore_shadow" | "deep_recovery"
+        );
+        if !valid_action {
+            return Err("Aksi recovery tidak valid.".to_string());
+        }
+        let json_str = serde_json::to_string(task).map_err(|e| e.to_string())?;
+        {
+            let conn = self.conn.lock().unwrap();
+            let n = conn
+                .execute(
+                    "UPDATE devices SET pending_recovery_json = ?1 WHERE mac_address = ?2",
+                    params![json_str, mac],
+                )
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("Perangkat tidak ditemukan".to_string());
+            }
+        }
+        let _ = self.append_device_log(
+            &mac,
+            "INFO",
+            "RECOVERY",
+            &format!(
+                "Perintah Data Recovery ('{}') dijadwalkan untuk dieksekusi Agent (auto virus scan: {}).",
+                task.action,
+                if task.auto_virus_scan { "YA" } else { "TIDAK" }
+            ),
+        );
+        self.get_device_by_mac(&mac)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "Perangkat tidak ditemukan".to_string())
+    }
+
+    pub fn consume_agent_recovery_task(&self, mac_raw: &str) -> Option<AgentRecoveryTask> {
+        let mac = normalize_mac(mac_raw);
+        let conn = self.conn.lock().unwrap();
+        let raw: String = conn
+            .query_row(
+                "SELECT COALESCE(pending_recovery_json, '') FROM devices WHERE mac_address = ?1",
+                params![mac],
+                |r| r.get(0),
+            )
+            .ok()?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let _ = conn.execute(
+            "UPDATE devices SET pending_recovery_json = '' WHERE mac_address = ?1",
+            params![mac],
+        );
+        serde_json::from_str::<AgentRecoveryTask>(&raw).ok()
     }
 
     pub fn build_and_consume_agent_shield(&self, mac_raw: &str) -> AgentShieldInstructions {

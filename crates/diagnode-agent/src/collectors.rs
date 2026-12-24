@@ -1,13 +1,21 @@
 use chrono::Utc;
 use diagnode_shared::{
-    normalize_mac, AgentShieldInstructions, BatteryDiag, CpuDiag, CpuSpec, GpuDiag, GpuSpec,
-    HardwareSpecs, MemoryDiag, MemorySpec, MoboDiag, MotherboardSpec, NetworkDiag, PartitionDiag,
-    PowerDiag, RamModule, SecurityDiag, StorageDiag, StorageSpec, TelemetryPayload, ThreatLogItem,
+    normalize_mac, AgentRecoveryTask, AgentShieldInstructions, BatteryDiag, CpuDiag, CpuSpec,
+    GpuDiag, GpuSpec, HardwareSpecs, MemoryDiag, MemorySpec, MoboDiag, MotherboardSpec,
+    NetworkDiag, PartitionDiag, PowerDiag, RamModule, RecoveryDiag, RecoveryItem, SecurityDiag,
+    ShadowCopyInfo, StorageDiag, StorageSpec, TelemetryPayload, ThreatLogItem,
 };
 use serde_json::Value;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 use sysinfo::{Components, Disks, Networks, System};
+
+static RECOVERY_STATE: OnceLock<Mutex<Option<RecoveryDiag>>> = OnceLock::new();
+
+fn recovery_store() -> &'static Mutex<Option<RecoveryDiag>> {
+    RECOVERY_STATE.get_or_init(|| Mutex::new(None))
+}
 
 /// Run a PowerShell script silently and parse JSON output (Windows only)
 #[cfg(target_os = "windows")]
@@ -1034,6 +1042,7 @@ pub fn collect_full_telemetry(
         network_diag,
         infra_diag: None,
         security_diag,
+        recovery_diag: recovery_store().lock().ok().and_then(|g| g.clone()),
     }
 }
 
@@ -1270,4 +1279,358 @@ pub fn apply_shield_instructions(shield: &AgentShieldInstructions) {
                 .output();
         });
     }
+}
+
+// ============================================================================
+// DiagNode Data Recovery (Pre-Recovery Scan + Safe Restore + Auto Virus Scan)
+// ============================================================================
+
+fn run_pre_recovery_scan_internal() -> RecoveryDiag {
+    let now_str = Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        let scan_val = run_ps_json(
+            "$shell = New-Object -ComObject Shell.Application; \
+             $rb = $shell.NameSpace(10); \
+             $items = @(); \
+             if ($rb) { \
+               foreach ($it in ($rb.Items() | Select-Object -First 80)) { \
+                 $origDir = $rb.GetDetailsOf($it, 1); \
+                 $delDate = $rb.GetDetailsOf($it, 2); \
+                 $sz = 0; try { $sz = (Get-Item -LiteralPath $it.Path -ErrorAction SilentlyContinue).Length } catch {}; \
+                 $ext = [System.IO.Path]::GetExtension($it.Name).TrimStart('.'); \
+                 $items += [PSCustomObject]@{ \
+                   id = [string]$it.Path; \
+                   source = 'RecycleBin'; \
+                   file_name = [string]$it.Name; \
+                   original_path = (Join-Path $origDir $it.Name); \
+                   size_bytes = [uint64](if ($sz) { $sz } else { 0 }); \
+                   deleted_at = [string]$delDate; \
+                   extension = [string]$ext \
+                 } \
+               } \
+             } \
+             $vss = @(Get-CimInstance Win32_ShadowCopy -ErrorAction SilentlyContinue | Sort-Object InstallDate -Descending | Select-Object -First 12 | ForEach-Object { \
+               [PSCustomObject]@{ \
+                 shadow_id = [string]$_.ID; \
+                 volume = [string]$_.VolumeName; \
+                 created_at = if ($_.InstallDate) { $_.InstallDate.ToString('yyyy-MM-dd HH:mm:ss') } else { '-' }; \
+                 device_object = [string]$_.DeviceObject \
+               } \
+             }); \
+             $winfrOk = [bool](Get-Command winfr -ErrorAction SilentlyContinue); \
+             $vols = @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue | Where-Object { $_.Free -gt 500MB } | Sort-Object @{Expression={if($_.Name -eq 'C'){1}else{0}}}, @{Expression={$_.Free};Descending=$true}); \
+             $recDrive = if ($vols.Count -gt 0) { $vols[0].Name + ':\\DiagNode_Recovery' } else { 'C:\\DiagNode_Recovery' }; \
+             $freeGb = if ($vols.Count -gt 0) { [math]::Round($vols[0].Free / 1GB, 1) } else { 0 }; \
+             $badDisk = @(Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.HealthStatus -ne 'Healthy' }).Count; \
+             [PSCustomObject]@{ \
+               items = $items; \
+               vss = $vss; \
+               winfr = $winfrOk; \
+               rec_dest = $recDrive; \
+               free_gb = $freeGb; \
+               disk_ok = ($badDisk -eq 0) \
+             } | ConvertTo-Json -Depth 4 -Compress",
+        );
+
+        let recycle_bin_items: Vec<RecoveryItem> =
+            json_as_array(scan_val.as_ref().and_then(|v| v.get("items")).cloned())
+                .into_iter()
+                .map(|x| RecoveryItem {
+                    id: x.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                    source: x.get("source").and_then(Value::as_str).unwrap_or("RecycleBin").to_string(),
+                    file_name: x.get("file_name").and_then(Value::as_str).unwrap_or("-").to_string(),
+                    original_path: x.get("original_path").and_then(Value::as_str).unwrap_or("-").to_string(),
+                    size_bytes: x.get("size_bytes").and_then(Value::as_u64).unwrap_or(0),
+                    deleted_at: x.get("deleted_at").and_then(Value::as_str).unwrap_or("-").to_string(),
+                    extension: x.get("extension").and_then(Value::as_str).unwrap_or("").to_string(),
+                })
+                .collect();
+
+        let shadow_copies: Vec<ShadowCopyInfo> =
+            json_as_array(scan_val.as_ref().and_then(|v| v.get("vss")).cloned())
+                .into_iter()
+                .map(|x| ShadowCopyInfo {
+                    shadow_id: x.get("shadow_id").and_then(Value::as_str).unwrap_or("").to_string(),
+                    volume: x.get("volume").and_then(Value::as_str).unwrap_or("-").to_string(),
+                    created_at: x.get("created_at").and_then(Value::as_str).unwrap_or("-").to_string(),
+                    device_object: x.get("device_object").and_then(Value::as_str).unwrap_or("").to_string(),
+                })
+                .collect();
+
+        let disk_health_ok = scan_val
+            .as_ref()
+            .and_then(|v| v.get("disk_ok"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let deep_scan_available = scan_val
+            .as_ref()
+            .and_then(|v| v.get("winfr"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let recommended_dest = scan_val
+            .as_ref()
+            .and_then(|v| v.get("rec_dest"))
+            .and_then(Value::as_str)
+            .unwrap_or("C:\\DiagNode_Recovery")
+            .to_string();
+        let free_gb = scan_val
+            .as_ref()
+            .and_then(|v| v.get("free_gb"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+
+        let prev = recovery_store().lock().ok().and_then(|g| g.clone());
+        let disk_safety_note = if disk_health_ok {
+            format!(
+                "Disk sehat (S.M.A.R.T. Healthy) — Sisa ruang partisi tujuan {:.1} GB. Ditemukan {} file Recycle Bin & {} Shadow Copy.",
+                free_gb,
+                recycle_bin_items.len(),
+                shadow_copies.len()
+            )
+        } else {
+            format!(
+                "PERINGATAN: Disk terdeteksi Caution/Unhealthy! Segera pulihkan ke partisi lain ({}).",
+                recommended_dest
+            )
+        };
+
+        RecoveryDiag {
+            scanned_at: now_str,
+            disk_health_ok,
+            disk_safety_note,
+            recommended_dest,
+            recycle_bin_items,
+            shadow_copies,
+            deep_scan_available,
+            last_recovery_status: prev
+                .as_ref()
+                .map(|p| p.last_recovery_status.clone())
+                .unwrap_or_else(|| "Pre-Recovery Scan selesai — siap dipulihkan".to_string()),
+            last_recovery_files: prev.as_ref().map(|p| p.last_recovery_files.clone()).unwrap_or_default(),
+            last_recovery_virus_clean: prev.and_then(|p| p.last_recovery_virus_clean),
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut items = Vec::new();
+        for dir in ["/root/.local/share/Trash/files", "/tmp"] {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for ent in rd.flatten().take(40) {
+                    if let Ok(meta) = ent.metadata() {
+                        if meta.is_file() {
+                            let fname = ent.file_name().to_string_lossy().to_string();
+                            let path_str = ent.path().to_string_lossy().to_string();
+                            let ext = ent
+                                .path()
+                                .extension()
+                                .map(|e| e.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            items.push(RecoveryItem {
+                                id: path_str.clone(),
+                                source: if dir.contains("Trash") {
+                                    "RecycleBin".to_string()
+                                } else {
+                                    "TempBackup".to_string()
+                                },
+                                file_name: fname,
+                                original_path: path_str,
+                                size_bytes: meta.len(),
+                                deleted_at: "-".to_string(),
+                                extension: ext,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let prev = recovery_store().lock().ok().and_then(|g| g.clone());
+        RecoveryDiag {
+            scanned_at: now_str,
+            disk_health_ok: true,
+            disk_safety_note: format!("Linux Host — Ditemukan {} file Trash/Temp yang dapat diamankan.", items.len()),
+            recommended_dest: "/var/tmp/diagnode_recovery".to_string(),
+            recycle_bin_items: items,
+            shadow_copies: Vec::new(),
+            deep_scan_available: false,
+            last_recovery_status: prev
+                .as_ref()
+                .map(|p| p.last_recovery_status.clone())
+                .unwrap_or_else(|| "Pre-Recovery Scan selesai".to_string()),
+            last_recovery_files: prev.as_ref().map(|p| p.last_recovery_files.clone()).unwrap_or_default(),
+            last_recovery_virus_clean: prev.and_then(|p| p.last_recovery_virus_clean),
+        }
+    }
+}
+
+pub fn execute_recovery_task(task: AgentRecoveryTask) {
+    std::thread::spawn(move || {
+        match task.action.as_str() {
+            "scan" => {
+                let diag = run_pre_recovery_scan_internal();
+                if let Ok(mut guard) = recovery_store().lock() {
+                    *guard = Some(diag);
+                }
+            }
+            "restore_recycle" | "restore_shadow" | "deep_recovery" => {
+                let mut diag = run_pre_recovery_scan_internal();
+                let base_dest = if task.destination_dir.trim().is_empty() {
+                    diag.recommended_dest.clone()
+                } else {
+                    task.destination_dir.trim().to_string()
+                };
+                let stamp = Utc::now().format("%Y%m%d_%H%M%S").to_string();
+                let target_folder = if cfg!(target_os = "windows") {
+                    format!("{}\\Restore_{}", base_dest.trim_end_matches('\\'), stamp)
+                } else {
+                    format!("{}/Restore_{}", base_dest.trim_end_matches('/'), stamp)
+                };
+                let _ = std::fs::create_dir_all(&target_folder);
+
+                let mut restored_files: Vec<String> = Vec::new();
+
+                if task.action == "restore_recycle" {
+                    let selected_set: std::collections::HashSet<String> =
+                        task.target_items.iter().cloned().collect();
+                    for item in &diag.recycle_bin_items {
+                        if !selected_set.is_empty() && !selected_set.contains(&item.id) {
+                            continue;
+                        }
+                        let src = std::path::Path::new(&item.id);
+                        if src.exists() && src.is_file() {
+                            let safe_name = item.file_name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+                            let dst = std::path::Path::new(&target_folder).join(&safe_name);
+                            if std::fs::copy(src, &dst).is_ok() {
+                                restored_files.push(dst.to_string_lossy().to_string());
+                            }
+                        }
+                    }
+                } else if task.action == "deep_recovery" {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let drive = if task.source_drive.trim().is_empty() {
+                            "C:"
+                        } else {
+                            task.source_drive.trim()
+                        };
+                        let exts: Vec<String> = if task.extensions.trim().is_empty() {
+                            vec!["docx", "xlsx", "pdf", "jpg", "png", "zip"]
+                                .into_iter()
+                                .map(String::from)
+                                .collect()
+                        } else {
+                            task.extensions
+                                .split(',')
+                                .map(|s| s.trim().trim_start_matches('.').to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        };
+                        if diag.deep_scan_available {
+                            let mut cmd = Command::new("winfr");
+                            cmd.arg(drive).arg(&target_folder).arg("/regular");
+                            for ext in &exts {
+                                cmd.arg("/n").arg(format!("*.{ext}"));
+                            }
+                            let _ = cmd.output();
+                        }
+                        // Collect any recovered files inside target_folder
+                        if let Ok(rd) = std::fs::read_dir(&target_folder) {
+                            for ent in rd.flatten().take(100) {
+                                if ent.path().is_file() {
+                                    restored_files.push(ent.path().to_string_lossy().to_string());
+                                }
+                            }
+                        }
+                    }
+                } else if task.action == "restore_shadow" {
+                    #[cfg(target_os = "windows")]
+                    if let Some(dev_obj) = task.target_items.first().filter(|s| !s.trim().is_empty()) {
+                        let link_dir = format!("{}_vss_mount", target_folder);
+                        let src_link = format!("{}\\", dev_obj.trim_end_matches('\\'));
+                        let _ = Command::new("cmd")
+                            .args(["/c", "mklink", "/d", &link_dir, &src_link])
+                            .output();
+                        let exts: Vec<String> = if task.extensions.trim().is_empty() {
+                            vec!["docx", "xlsx", "pdf", "pptx", "jpg", "png"]
+                                .into_iter()
+                                .map(String::from)
+                                .collect()
+                        } else {
+                            task.extensions
+                                .split(',')
+                                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                                .filter(|s| !s.is_empty())
+                                .collect()
+                        };
+                        let users_dir = std::path::Path::new(&link_dir).join("Users");
+                        if let Ok(users) = std::fs::read_dir(&users_dir) {
+                            for u in users.flatten() {
+                                for sub in ["Desktop", "Documents"] {
+                                    let p = u.path().join(sub);
+                                    if let Ok(files) = std::fs::read_dir(&p) {
+                                        for f in files.flatten().take(40) {
+                                            if f.path().is_file() {
+                                                let ext = f
+                                                    .path()
+                                                    .extension()
+                                                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                                                    .unwrap_or_default();
+                                                if exts.is_empty() || exts.contains(&ext) {
+                                                    let dst = std::path::Path::new(&target_folder).join(f.file_name());
+                                                    if std::fs::copy(f.path(), &dst).is_ok() {
+                                                        restored_files.push(dst.to_string_lossy().to_string());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let _ = Command::new("cmd").args(["/c", "rmdir", &link_dir]).output();
+                    }
+                }
+
+                // Auto Virus Scan on recovered folder before reporting done
+                let mut virus_clean: Option<bool> = None;
+                let mut scan_note = String::new();
+                #[cfg(target_os = "windows")]
+                if task.auto_virus_scan && !restored_files.is_empty() {
+                    let safe_path = target_folder.replace('\'', "''");
+                    let ps_cmd = format!(
+                        "Start-MpScan -ScanType CustomScan -ScanPath '{}' -ErrorAction SilentlyContinue; \
+                         $hits = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object {{ $_.InitialDetectionTime -gt (Get-Date).AddMinutes(-5) }}); \
+                         [PSCustomObject]@{{ hits = $hits.Count }} | ConvertTo-Json -Compress",
+                        safe_path
+                    );
+                    if let Some(res) = run_ps_json(&ps_cmd) {
+                        let hits = res.get("hits").and_then(Value::as_u64).unwrap_or(0);
+                        virus_clean = Some(hits == 0);
+                        scan_note = if hits == 0 {
+                            " | Auto-Scan Virus: BERSIH (0 ancaman)".to_string()
+                        } else {
+                            format!(" | PERINGATAN Auto-Scan Virus: {} ancaman terdeteksi & dikarantina!", hits)
+                        };
+                    }
+                }
+
+                diag.last_recovery_status = format!(
+                    "Selesai ({}) — {} file diselamatkan ke {}{}",
+                    task.action,
+                    restored_files.len(),
+                    target_folder,
+                    scan_note
+                );
+                diag.last_recovery_files = restored_files;
+                diag.last_recovery_virus_clean = virus_clean;
+
+                if let Ok(mut guard) = recovery_store().lock() {
+                    *guard = Some(diag);
+                }
+            }
+            _ => {}
+        }
+    });
 }

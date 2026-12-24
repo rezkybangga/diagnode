@@ -22,6 +22,7 @@ const state = {
   filterOnline: 'all',
   agentPlatformTab: 'windows',
   shieldConfig: { custom_blacklist: [], custom_whitelist: [], builtin_count: 0 },
+  recoveryMac: null,
   charts: {},
   sse: null,
   pollTimer: null,
@@ -267,6 +268,9 @@ function openActionMenu(event, mac) {
       !isInfra && isAdopted
         ? `<button class="action-menu-item" onclick="closeActionMenu(); triggerDeviceScan('${esc(mac)}')">
              &#128737; Scan Virus (Defender)
+           </button>
+           <button class="action-menu-item" onclick="closeActionMenu(); state.recoveryMac='${esc(mac)}'; navigate('recovery')">
+             &#128190; Data Recovery
            </button>`
         : ''
     }
@@ -652,7 +656,7 @@ async function startAuthenticatedSession() {
 }
 
 function isFormViewOrTyping() {
-  if (['sites', 'register', 'network', 'users', 'agent', 'shield'].includes(state.view)) return true;
+  if (['sites', 'register', 'network', 'users', 'agent', 'shield', 'recovery'].includes(state.view)) return true;
   const active = document.activeElement;
   const content = document.getElementById('appContent');
   if (active && content && content.contains(active)) {
@@ -829,6 +833,7 @@ function renderCurrentView() {
   else if (state.view === 'network') renderNetwork(root);
   else if (state.view === 'logs' || state.view === 'alerts') renderLogs(root);
   else if (state.view === 'shield') renderShield(root);
+  else if (state.view === 'recovery') renderRecovery(root);
   else if (state.view === 'agent') renderAgentGuide(root);
   else if (state.view === 'users') renderUsers(root);
 
@@ -2723,6 +2728,292 @@ async function renderLogs(root) {
     </div>
   `;
   if (window.feather) feather.replace();
+}
+
+// -------------------- View: DiagNode Data Recovery (Pre-Recovery Scan + Safe Restore + Auto Virus Scan) --------------------
+function formatBytesShort(bytes) {
+  const b = Number(bytes || 0);
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1024 * 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function renderRecovery(root) {
+  const pcs = state.devices.filter((d) => d.device_type === 'pc' || d.device_type === 'laptop');
+  if (!state.recoveryMac || !pcs.find((p) => p.mac_address === state.recoveryMac)) {
+    state.recoveryMac = pcs[0]?.mac_address || null;
+  }
+  const dev = pcs.find((p) => p.mac_address === state.recoveryMac) || null;
+  const rec = dev?.latest_telemetry?.recovery_diag || null;
+  const pendingAct = dev?.pending_recovery_action || '';
+
+  const pcOpts = pcs
+    .map(
+      (p) =>
+        `<option value="${esc(p.mac_address)}" ${p.mac_address === state.recoveryMac ? 'selected' : ''}>${esc(p.operator_name)} (${esc(p.static_ip)}) — ${p.online ? 'UP' : 'DOWN'}</option>`
+    )
+    .join('');
+
+  const rbItems = rec?.recycle_bin_items || [];
+  const vssItems = rec?.shadow_copies || [];
+  const destDefault = rec?.recommended_dest || 'C:\\DiagNode_Recovery';
+
+  const rbRows = rbItems
+    .map(
+      (it, idx) => `
+      <tr>
+        <td><input type="checkbox" class="rec-rb-chk" value="${esc(it.id)}" checked /></td>
+        <td>
+          <strong>${esc(it.file_name)}</strong>
+          ${it.extension ? `<span class="badge badge-neutral mono" style="margin-left:4px;">.${esc(it.extension)}</span>` : ''}
+        </td>
+        <td class="mono text-muted" style="font-size:11.5px;word-break:break-all;">${esc(it.original_path)}</td>
+        <td class="mono" style="white-space:nowrap;">${formatBytesShort(it.size_bytes)}</td>
+        <td class="mono text-muted" style="font-size:11.5px;white-space:nowrap;">${esc(it.deleted_at || '-')}</td>
+      </tr>
+    `
+    )
+    .join('');
+
+  const vssRows = vssItems
+    .map(
+      (v) => `
+      <tr>
+        <td class="mono" style="font-size:12px;">${esc(v.created_at)}</td>
+        <td class="mono" style="font-size:11.5px;">${esc(v.device_object)}</td>
+        <td>
+          <button type="button" class="btn btn-outline-primary btn-sm" onclick="runRecoveryAction('restore_shadow', ['${esc(v.device_object)}'])" ${pendingAct ? 'disabled' : ''}>
+            Pulihkan dari Snapshot Ini
+          </button>
+        </td>
+      </tr>
+    `
+    )
+    .join('');
+
+  root.innerHTML = `
+    <div class="page-header">
+      <div>
+        <h3 class="page-title">DiagNode Data Recovery — Scan Sebelum Recovery</h3>
+        <p class="page-subtitle">Pemindaian aman (Recycle Bin, Volume Shadow Copy &amp; S.M.A.R.T. Disk) + Pemulihan ke Folder Aman + Auto-Scan Virus Defender</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-body">
+        <div class="grid-3" style="align-items:end;margin-bottom:0;">
+          <div class="form-group" style="margin-bottom:0;">
+            <label>Pilih PC / Laptop Target *</label>
+            <select class="form-control" onchange="state.recoveryMac=this.value; renderCurrentView();">
+              ${pcOpts || '<option value="">Belum ada PC/Laptop terdaftar</option>'}
+            </select>
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>Folder Tujuan Recovery Aman</label>
+            <input type="text" id="recDestDir" class="form-control mono" value="${esc(destDefault)}" placeholder="D:\\DiagNode_Recovery" />
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <button type="button" class="btn btn-primary" onclick="runRecoveryAction('scan')" ${!dev || pendingAct ? 'disabled' : ''}>
+              <i data-feather="search"></i> ${pendingAct === 'scan' ? 'Sedang Scan (~15 dtk)...' : 'Scan Sebelum Recovery'}
+            </button>
+            <button type="button" class="btn btn-light" onclick="refreshAll(false, true)">
+              <i data-feather="refresh-cw"></i> Refresh Hasil
+            </button>
+          </div>
+        </div>
+        <div style="margin-top:10px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;">
+          <label style="display:flex;align-items:center;gap:7px;margin:0;cursor:pointer;font-size:13px;">
+            <input type="checkbox" id="recAutoVirusScan" checked style="width:16px;height:16px;" />
+            Otomatis <strong>Scan Virus (Windows Defender)</strong> pada folder hasil recovery
+          </label>
+          ${pendingAct ? `<span class="badge badge-medium">Menunggu Agent menjalankan: ${esc(pendingAct)}...</span>` : ''}
+        </div>
+      </div>
+    </div>
+
+    ${
+      dev
+        ? `
+          <!-- Pre-Recovery Safety Check & Status -->
+          <div class="grid-4">
+            <div class="card">
+              <div class="card-body">
+                <div class="card-title" style="margin-bottom:6px;">Kesehatan Disk (Safety)</div>
+                <div style="font-size:18px;font-weight:700;color:${rec ? (rec.disk_health_ok ? 'var(--success)' : 'var(--danger)') : 'var(--text-muted)'};">
+                  ${rec ? (rec.disk_health_ok ? 'AMAN (Healthy)' : 'WASPADA') : 'Belum Scan'}
+                </div>
+                <div class="text-muted" style="font-size:11.5px;margin-top:4px;">${esc(rec?.disk_safety_note || 'Klik "Scan Sebelum Recovery" untuk memeriksa disk & file terhapus.')}</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-body">
+                <div class="card-title" style="margin-bottom:6px;">File di Recycle Bin</div>
+                <div class="kpi-value">${rbItems.length}</div>
+                <div class="kpi-meta">File siap dipulihkan cepat</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-body">
+                <div class="card-title" style="margin-bottom:6px;">Shadow Copy (VSS)</div>
+                <div class="kpi-value">${vssItems.length}</div>
+                <div class="kpi-meta">Snapshot / Restore Point</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-body">
+                <div class="card-title" style="margin-bottom:6px;">Scan Virus Recovery</div>
+                <div style="font-size:16px;font-weight:700;color:${rec?.last_recovery_virus_clean === true ? 'var(--success)' : rec?.last_recovery_virus_clean === false ? 'var(--danger)' : 'var(--text-muted)'};">
+                  ${rec?.last_recovery_virus_clean === true ? 'BERSIH (0 Virus)' : rec?.last_recovery_virus_clean === false ? 'ADA ANCAMAN!' : '-'}
+                </div>
+                <div class="text-muted" style="font-size:11.5px;margin-top:4px;">${esc(rec?.last_recovery_status || 'Belum ada riwayat recovery')}</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Recycle Bin Recovery Table -->
+          <div class="card">
+            <div class="card-body">
+              <div class="card-header-flex">
+                <span class="card-title"><i data-feather="trash-2"></i> Hasil Pre-Recovery Scan: File Terhapus di Recycle Bin (${rbItems.length})</span>
+                ${
+                  rbItems.length
+                    ? `<div style="display:flex;gap:8px;flex-wrap:wrap;">
+                         <button type="button" class="btn btn-success btn-sm" onclick="restoreSelectedRecycleItems()" ${pendingAct ? 'disabled' : ''}>
+                           <i data-feather="rotate-ccw"></i> Pulihkan File Terpilih (+ Scan Virus)
+                         </button>
+                       </div>`
+                    : ''
+                }
+              </div>
+              <div class="table-responsive">
+                <table class="noble-table">
+                  <thead>
+                    <tr>
+                      <th><input type="checkbox" checked onchange="document.querySelectorAll('.rec-rb-chk').forEach(c => c.checked = this.checked)" /></th>
+                      <th>Nama File</th>
+                      <th>Lokasi Folder Asli</th>
+                      <th>Ukuran</th>
+                      <th>Waktu Dihapus</th>
+                    </tr>
+                  </thead>
+                  <tbody>${rbRows || '<tr><td colspan="5" class="text-muted" style="text-align:center;padding:20px;">Belum ada hasil scan atau Recycle Bin kosong. Klik <strong>Scan Sebelum Recovery</strong> di atas.</td></tr>'}</tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- Shadow Copy (VSS) & Deep Recovery (Shift+Delete) -->
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-body">
+                <div class="card-header-flex">
+                  <span class="card-title"><i data-feather="layers"></i> Volume Shadow Copy / Previous Versions (${vssItems.length})</span>
+                </div>
+                <div class="table-responsive">
+                  <table class="noble-table">
+                    <thead>
+                      <tr>
+                        <th>Tanggal Snapshot</th>
+                        <th>Volume Snapshot</th>
+                        <th>Aksi</th>
+                      </tr>
+                    </thead>
+                    <tbody>${vssRows || '<tr><td colspan="3" class="text-muted" style="text-align:center;padding:18px;">Tidak ada Shadow Copy (VSS) terdeteksi pada PC ini.</td></tr>'}</tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-body">
+                <div class="card-header-flex">
+                  <span class="card-title"><i data-feather="hard-drive"></i> Deep Recovery (File Shift+Delete)</span>
+                  <span class="badge ${rec?.deep_scan_available ? 'badge-high' : 'badge-neutral'}">${rec?.deep_scan_available ? 'winfr Siap' : 'Mode Standar'}</span>
+                </div>
+                <p class="text-muted" style="font-size:12.5px;margin-bottom:12px;">
+                  Memindai file yang terhapus permanen (Shift+Delete) berdasarkan ekstensi ke folder aman tujuan, lalu otomatis di-scan Windows Defender.
+                </p>
+                <div class="form-grid-2">
+                  <div class="form-group">
+                    <label>Drive Sumber</label>
+                    <select id="recSourceDrive" class="form-control mono">
+                      <option value="C:">C:</option>
+                      <option value="D:">D:</option>
+                      <option value="E:">E:</option>
+                    </select>
+                  </div>
+                  <div class="form-group">
+                    <label>Filter Ekstensi (pisahkan koma)</label>
+                    <input type="text" id="recExtensions" class="form-control mono" value="docx,xlsx,pdf,jpg,png,zip" />
+                  </div>
+                </div>
+                <button type="button" class="btn btn-outline-primary btn-sm" onclick="runRecoveryAction('deep_recovery')" ${pendingAct ? 'disabled' : ''}>
+                  <i data-feather="cpu"></i> Jalankan Deep Recovery (+ Auto Scan Virus)
+                </button>
+              </div>
+            </div>
+          </div>
+
+          ${
+            (rec?.last_recovery_files || []).length
+              ? `<div class="card">
+                   <div class="card-body">
+                     <div class="card-title" style="margin-bottom:10px;"><i data-feather="check-circle"></i> File Berhasil Diselamatkan Terakhir (${rec.last_recovery_files.length})</div>
+                     <div class="code-block" style="max-height:180px;overflow-y:auto;font-size:12px;">${esc(rec.last_recovery_files.join('\n'))}</div>
+                   </div>
+                 </div>`
+              : ''
+          }
+        `
+        : `<div class="card"><div class="card-body text-muted" style="text-align:center;padding:28px;">Belum ada PC atau Laptop yang terdaftar.</div></div>`
+    }
+  `;
+  if (window.feather) feather.replace();
+}
+
+async function runRecoveryAction(action, targetItems = []) {
+  if (!state.recoveryMac) return;
+  const destination_dir = (document.getElementById('recDestDir')?.value || '').trim();
+  const extensions = (document.getElementById('recExtensions')?.value || 'docx,xlsx,pdf,jpg,png,zip').trim();
+  const source_drive = (document.getElementById('recSourceDrive')?.value || 'C:').trim();
+  const auto_virus_scan = Boolean(document.getElementById('recAutoVirusScan')?.checked);
+  try {
+    await fetchJSON(`/api/devices/${encodeURIComponent(state.recoveryMac)}/recovery`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action,
+        target_items: targetItems,
+        destination_dir,
+        extensions,
+        source_drive,
+        auto_virus_scan,
+      }),
+    });
+    const labelMap = {
+      scan: 'Pre-Recovery Scan dijadwalkan ke Agent (~15 dtk). Klik Refresh Hasil sebentar lagi.',
+      restore_recycle: 'Pemulihan file Recycle Bin (+ Auto Scan Virus) dikirim ke Agent!',
+      restore_shadow: 'Pemulihan dari Shadow Copy (+ Auto Scan Virus) dikirim ke Agent!',
+      deep_recovery: 'Deep Recovery Shift+Delete (+ Auto Scan Virus) dikirim ke Agent!',
+    };
+    showToast(labelMap[action] || 'Perintah Recovery dikirim ke Agent!', 'success');
+    await refreshAll(true, true);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+function restoreSelectedRecycleItems() {
+  const selected = [...document.querySelectorAll('.rec-rb-chk:checked')].map((el) => el.value);
+  if (!selected.length) {
+    showToast('Centang minimal 1 file yang ingin dipulihkan.', 'error');
+    return;
+  }
+  runRecoveryAction('restore_recycle', selected);
 }
 
 // -------------------- View: DiagNode Shield (Anti-Iklan & Anti-Virus Guard) --------------------

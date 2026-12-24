@@ -546,6 +546,57 @@ pub struct AgentShieldInstructions {
     pub blocked_domains: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RecoveryItem {
+    pub id: String,
+    pub source: String, // "RecycleBin", "ShadowCopy", "DeepScan"
+    pub file_name: String,
+    pub original_path: String,
+    pub size_bytes: u64,
+    pub deleted_at: String,
+    pub extension: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ShadowCopyInfo {
+    pub shadow_id: String,
+    pub volume: String,
+    pub created_at: String,
+    pub device_object: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RecoveryDiag {
+    pub scanned_at: String,
+    pub disk_health_ok: bool,
+    pub disk_safety_note: String,
+    pub recommended_dest: String,
+    #[serde(default)]
+    pub recycle_bin_items: Vec<RecoveryItem>,
+    #[serde(default)]
+    pub shadow_copies: Vec<ShadowCopyInfo>,
+    pub deep_scan_available: bool,
+    pub last_recovery_status: String,
+    #[serde(default)]
+    pub last_recovery_files: Vec<String>,
+    pub last_recovery_virus_clean: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AgentRecoveryTask {
+    pub action: String, // "scan", "restore_recycle", "restore_shadow", "deep_recovery"
+    #[serde(default)]
+    pub target_items: Vec<String>,
+    #[serde(default)]
+    pub destination_dir: String,
+    #[serde(default)]
+    pub extensions: String,
+    #[serde(default)]
+    pub source_drive: String,
+    #[serde(default = "default_true")]
+    pub auto_virus_scan: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TelemetryPayload {
     pub mac_address: String,
@@ -568,6 +619,8 @@ pub struct TelemetryPayload {
     pub infra_diag: Option<InfraDiag>,
     #[serde(default)]
     pub security_diag: Option<SecurityDiag>,
+    #[serde(default)]
+    pub recovery_diag: Option<RecoveryDiag>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,6 +661,8 @@ pub struct DeviceRecord {
     pub shield_defender_guard: bool,
     #[serde(default)]
     pub pending_scan: bool,
+    #[serde(default)]
+    pub pending_recovery_action: String,
     #[serde(default)]
     pub down_mute_note: String,
     #[serde(default = "default_true")]
