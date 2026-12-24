@@ -2,7 +2,7 @@ use chrono::Utc;
 use diagnode_shared::{
     normalize_mac, AgentShieldInstructions, BatteryDiag, CpuDiag, CpuSpec, GpuDiag, GpuSpec,
     HardwareSpecs, MemoryDiag, MemorySpec, MoboDiag, MotherboardSpec, NetworkDiag, PartitionDiag,
-    PowerDiag, RamModule, SecurityDiag, StorageDiag, StorageSpec, TelemetryPayload,
+    PowerDiag, RamModule, SecurityDiag, StorageDiag, StorageSpec, TelemetryPayload, ThreatLogItem,
 };
 use serde_json::Value;
 use std::process::Command;
@@ -1076,14 +1076,27 @@ pub fn collect_security_diag() -> SecurityDiag {
         let sec = run_ps_json(
             "$mp = Get-MpComputerStatus -ErrorAction SilentlyContinue; \
              $fw = Get-NetFirewallProfile -ErrorAction SilentlyContinue; \
-             $th = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -gt (Get-Date).AddDays(-7) }); \
+             $tmap = @{}; \
+             Get-MpThreat -ErrorAction SilentlyContinue | ForEach-Object { $tmap[[string]$_.ThreatID] = $_ }; \
+             $th = @(Get-MpThreatDetection -ErrorAction SilentlyContinue | Where-Object { $_.InitialDetectionTime -gt (Get-Date).AddDays(-14) } | Sort-Object InitialDetectionTime -Descending | Select-Object -First 20); \
+             $logs = @($th | ForEach-Object { \
+               $ti = $tmap[[string]$_.ThreatID]; \
+               $tname = if ($ti -and $ti.ThreatName) { [string]$ti.ThreatName } else { 'ThreatID-' + $_.ThreatID }; \
+               $sevNum = if ($ti) { [int]$ti.SeverityID } else { 0 }; \
+               $sev = switch ($sevNum) { 1 {'Low'} 2 {'Moderate'} 4 {'High'} 5 {'Severe'} default {'Unknown'} }; \
+               $res = if ($_.Resources) { (($_.Resources -join ', ') -replace 'file:_','') } else { '-' }; \
+               $dt = if ($_.InitialDetectionTime) { $_.InitialDetectionTime.ToString('yyyy-MM-dd HH:mm:ss') } else { '-' }; \
+               $act = if ($_.ActionSuccess) { 'Dikarantina / Dihapus' } else { 'Perlu Tindakan' }; \
+               [PSCustomObject]@{ threat_name=$tname; severity=$sev; file_path=$res; detected_at=$dt; action_status=$act } \
+             }); \
              [PSCustomObject]@{ \
                av = [bool]($mp.AntivirusEnabled); \
                rtp = [bool]($mp.RealTimeProtectionEnabled); \
                sig = [string]($mp.AntivirusSignatureVersion); \
                fw = [bool](($fw | Where-Object { $_.Enabled -eq $true }).Count -gt 0); \
-               threats = $th.Count \
-             } | ConvertTo-Json -Compress",
+               threats = $th.Count; \
+               logs = $logs \
+             } | ConvertTo-Json -Depth 4 -Compress",
         );
 
         let defender_enabled = sec.as_ref().and_then(|v| v.get("av")).and_then(Value::as_bool).unwrap_or(false);
@@ -1098,8 +1111,19 @@ pub fn collect_security_diag() -> SecurityDiag {
             .to_string();
         let threats_detected = sec.as_ref().and_then(|v| v.get("threats")).and_then(Value::as_u64).unwrap_or(0) as u32;
 
+        let threat_logs: Vec<ThreatLogItem> = json_as_array(sec.as_ref().and_then(|v| v.get("logs")).cloned())
+            .into_iter()
+            .map(|item| ThreatLogItem {
+                threat_name: item.get("threat_name").and_then(Value::as_str).unwrap_or("Unknown Threat").to_string(),
+                severity: item.get("severity").and_then(Value::as_str).unwrap_or("Unknown").to_string(),
+                file_path: item.get("file_path").and_then(Value::as_str).unwrap_or("-").to_string(),
+                detected_at: item.get("detected_at").and_then(Value::as_str).unwrap_or("-").to_string(),
+                action_status: item.get("action_status").and_then(Value::as_str).unwrap_or("-").to_string(),
+            })
+            .collect();
+
         let last_scan_status = if threats_detected > 0 {
-            format!("Terdeteksi {} ancaman (7 hari terakhir)", threats_detected)
+            format!("Terdeteksi {} ancaman (14 hari terakhir)", threats_detected)
         } else if defender_enabled {
             "Bersih (0 ancaman)".to_string()
         } else {
@@ -1125,6 +1149,7 @@ pub fn collect_security_diag() -> SecurityDiag {
             threats_detected,
             last_scan_status,
             detail,
+            threat_logs,
         }
     }
 
@@ -1154,6 +1179,7 @@ pub fn collect_security_diag() -> SecurityDiag {
             threats_detected: 0,
             last_scan_status: "Linux Server".to_string(),
             detail,
+            threat_logs: Vec::new(),
         }
     }
 }

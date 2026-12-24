@@ -887,13 +887,18 @@ impl Database {
             let _ = self.append_device_log(&mac, "INFO", "SOFTWARE", &net_msg);
             if let Some(sec) = &payload.security_diag {
                 if sec.threats_detected > 0 {
+                    let top_info = sec
+                        .threat_logs
+                        .first()
+                        .map(|t| format!(" | {} ({}) -> {}", t.threat_name, t.severity, t.file_path))
+                        .unwrap_or_default();
                     let _ = self.append_device_log(
                         &mac,
                         "ERROR",
                         "SECURITY",
                         &format!(
-                            "Ancaman Virus/Malware terdeteksi ({} ancaman): {}",
-                            sec.threats_detected, sec.detail
+                            "Ancaman Virus/Malware terdeteksi ({} ancaman){} — {}",
+                            sec.threats_detected, top_info, sec.detail
                         ),
                     );
                 } else if !sec.realtime_protection && sec.defender_enabled {

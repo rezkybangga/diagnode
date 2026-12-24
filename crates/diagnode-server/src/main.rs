@@ -610,31 +610,42 @@ fi
 
 while true; do
   clear || true
+  HOST_NAME="$(hostname 2>/dev/null || echo linux-host)"
+  SVC_STATE="$(systemctl is-active "$SERVICE_NAME" 2>/dev/null || echo inactive)"
+  printf "\033[1;36m"
+  echo "+======================================================================+"
+  echo "|   ____  ___    _    ____ _   _  ___  ____  _____    ____ _     ___   |"
+  echo "|  |  _ \|_ _|  / \  / ___| \ | |/ _ \|  _ \| ____|  / ___| |   |_ _|  |"
+  echo "|  | | | || |  / _ \| |  _|  \| | | | | | | |  _|   | |   | |    | |   |"
+  echo "|  | |_| || | / ___ \ |_| | |\  | |_| | |_| | |___  | |___| |___ | |   |"
+  echo "|  |____/|___/_/   \_\____|_| \_|\___/|____/|_____|  \____|_____|___|  |"
+  printf "\033[0m"
+  printf "\033[1;32m|  [SYS::AGENT_MANAGER v2.0]   //   Copyright (c) @rezkybangga         |\033[0m\n"
+  echo "+======================================================================+"
+  printf "  \033[0;90mHOST   :\033[0m %-24s \033[0;90mSTATUS :\033[0m %s\n" "$HOST_NAME" "$SVC_STATE"
+  printf "  \033[0;90mSERVER :\033[0m %-24s \033[0;90mSUBNET :\033[0m %s\n" "$SERVER_URL" "$SUBNET"
+  echo "+----------------------------------------------------------------------+"
+  printf "  \033[1;32m> [1] ./install --systemd\033[0m     :: Install & Jalankan Service Otomatis\n"
+  printf "  \033[1;36m> [2] ./agent   --once\033[0m        :: Tes Koneksi & Kirim Telemetry\n"
+  printf "  \033[1;33m> [3] ./status  --inspect\033[0m     :: Cek Status Service, PID & Shield\n"
+  printf "  \033[1;37m> [4] ./service --restart\033[0m     :: Restart Background Service\n"
+  printf "  \033[0;33m> [5] ./service --stop\033[0m        :: Hentikan Service Sementara\n"
+  printf "  \033[1;31m> [6] ./purge   --clean-all\033[0m   :: Uninstall Bersih Tak Tersisa\n"
   echo ""
-  echo "  ____________________________________________________________"
+  printf "  \033[0;90m> [0] exit 0\033[0m                  :: Keluar dari Console\n"
+  echo "+----------------------------------------------------------------------+"
+  printf "  \033[0;35m(c) 2026 rezkybangga — DiagNode Telemetry & Security Shield\033[0m\n"
+  echo "+======================================================================+"
   echo ""
-  echo "         DiagNode Agent Installer & Manager (Linux)           "
-  echo "      Server: $SERVER_URL  |  Subnet: $SUBNET"
-  echo "  ____________________________________________________________"
-  echo ""
-  echo "      [1] Install & Jalankan Service (systemd)"
-  echo "      [2] Tes Koneksi (Kirim Telemetry Sekali)"
-  echo "      [3] Cek Status Agent"
-  echo "      [4] Restart Agent"
-  echo "      [5] Stop Agent (Sementara)"
-  echo "      [6] Uninstall Bersih (Hapus Total Tak Tersisa)"
-  echo ""
-  echo "      [0] Exit"
-  echo "  ____________________________________________________________"
-  echo ""
-  read -r -p "  Pilih menu [1,2,3,4,5,6,0]: " choice
+  printf "\033[1;32mroot@diagnode\033[0m:\033[1;36m~/agent\033[0m$ pilih [1-6,0] > "
+  read -r choice
   case "$choice" in
-    1) install_systemd; read -r -p "  Tekan Enter..." ;;
-    2) test_once; read -r -p "  Tekan Enter..." ;;
-    3) show_status; read -r -p "  Tekan Enter..." ;;
-    4) restart_agent; read -r -p "  Tekan Enter..." ;;
-    5) stop_agent; read -r -p "  Tekan Enter..." ;;
-    6) uninstall_clean; read -r -p "  Tekan Enter..." ;;
+    1) install_systemd; read -r -p "  [ENTER] Kembali ke console..." ;;
+    2) test_once; read -r -p "  [ENTER] Kembali ke console..." ;;
+    3) show_status; read -r -p "  [ENTER] Kembali ke console..." ;;
+    4) restart_agent; read -r -p "  [ENTER] Kembali ke console..." ;;
+    5) stop_agent; read -r -p "  [ENTER] Kembali ke console..." ;;
+    6) uninstall_clean; read -r -p "  [ENTER] Kembali ke console..." ;;
     0) break ;;
   esac
 done
@@ -846,31 +857,47 @@ function Uninstall-DiagNodeAgent {{
 
 while ($true) {{
     Clear-Host
+    $privLbl = if ($IsAdmin) {{ "ADMINISTRATOR" }} else {{ "STANDARD_USER" }}
+    $procNow = Get-Process -Name "diagnode-agent" -ErrorAction SilentlyContinue
+    $runLbl  = if ($procNow) {{ "ONLINE (PID:$($procNow[0].Id))" }} else {{ "OFFLINE" }}
     Write-Host ""
-    Write-Host "  ____________________________________________________________" -ForegroundColor DarkGray
+    Write-Host "  +======================================================================+" -ForegroundColor DarkCyan
+    Write-Host "  |   ____  ___    _    ____ _   _  ___  ____  _____    ____ _     ___   |" -ForegroundColor Cyan
+    Write-Host "  |  |  _ \|_ _|  / \  / ___| \ | |/ _ \|  _ \| ____|  / ___| |   |_ _|  |" -ForegroundColor Cyan
+    Write-Host "  |  | | | || |  / _ \| |  _|  \| | | | | | | |  _|   | |   | |    | |   |" -ForegroundColor Cyan
+    Write-Host "  |  | |_| || | / ___ \ |_| | |\  | |_| | |_| | |___  | |___| |___ | |   |" -ForegroundColor Cyan
+    Write-Host "  |  |____/|___/_/   \_\____|_| \_|\___/|____/|_____|  \____|_____|___|  |" -ForegroundColor Cyan
+    Write-Host "  |                                                                      |" -ForegroundColor DarkCyan
+    Write-Host "  |  [SYS::AGENT_MANAGER v2.0]   //   Copyright (c) @rezkybangga         |" -ForegroundColor Green
+    Write-Host "  +======================================================================+" -ForegroundColor DarkCyan
+    Write-Host "  |  HOST   : " -NoNewline -ForegroundColor DarkGray; Write-Host ("$($env:COMPUTERNAME)".PadRight(23)) -NoNewline -ForegroundColor White; Write-Host " |  PRIV   : " -NoNewline -ForegroundColor DarkGray; Write-Host $privLbl -ForegroundColor Yellow
+    Write-Host "  |  AGENT  : " -NoNewline -ForegroundColor DarkGray; Write-Host ($runLbl.PadRight(23)) -NoNewline -ForegroundColor $(if ($procNow) {{ "Green" }} else {{ "Red" }}); Write-Host " |  SUBNET : " -NoNewline -ForegroundColor DarkGray; Write-Host $Subnet -ForegroundColor Cyan
+    Write-Host "  |  SERVER : " -NoNewline -ForegroundColor DarkGray; Write-Host $ServerUrl -ForegroundColor Gray
+    Write-Host "  +----------------------------------------------------------------------+" -ForegroundColor DarkGray
+    Write-Host "  |  > [1] " -NoNewline -ForegroundColor Green; Write-Host "./install --daemon" -NoNewline -ForegroundColor Green; Write-Host "     :: Install & Jalankan Background" -ForegroundColor White
+    Write-Host "  |  > [2] " -NoNewline -ForegroundColor Cyan; Write-Host "./agent   --once" -NoNewline -ForegroundColor Cyan; Write-Host "       :: Tes Koneksi & Kirim Telemetry" -ForegroundColor White
+    Write-Host "  |  > [3] " -NoNewline -ForegroundColor Yellow; Write-Host "./status  --inspect" -NoNewline -ForegroundColor Yellow; Write-Host "    :: Cek Status Task, PID & Shield" -ForegroundColor White
+    Write-Host "  |  > [4] " -NoNewline -ForegroundColor White; Write-Host "./service --restart" -NoNewline -ForegroundColor White; Write-Host "    :: Restart Background Agent" -ForegroundColor Gray
+    Write-Host "  |  > [5] " -NoNewline -ForegroundColor DarkYellow; Write-Host "./service --stop" -NoNewline -ForegroundColor DarkYellow; Write-Host "       :: Hentikan Agent Sementara" -ForegroundColor Gray
+    Write-Host "  |  > [6] " -NoNewline -ForegroundColor Red; Write-Host "./purge   --clean-all" -NoNewline -ForegroundColor Red; Write-Host "  :: Uninstall Bersih Tak Tersisa" -ForegroundColor Red
+    Write-Host "  |                                                                      |" -ForegroundColor DarkGray
+    Write-Host "  |  > [0] " -NoNewline -ForegroundColor DarkGray; Write-Host "exit 0" -NoNewline -ForegroundColor DarkGray; Write-Host "                 :: Keluar dari Console" -ForegroundColor DarkGray
+    Write-Host "  +----------------------------------------------------------------------+" -ForegroundColor DarkGray
+    Write-Host "  |  Copyright (c) 2026 @rezkybangga — DiagNode Telemetry & Shield       |" -ForegroundColor Magenta
+    Write-Host "  +======================================================================+" -ForegroundColor DarkCyan
     Write-Host ""
-    Write-Host "             DiagNode Agent Installer & Manager               " -ForegroundColor Cyan
-    Write-Host "      Server: $ServerUrl  |  Subnet: $Subnet" -ForegroundColor DarkGray
-    Write-Host "  ____________________________________________________________" -ForegroundColor DarkGray
-    Write-Host ""
-    Write-Host "      [1] " -NoNewline; Write-Host "Install & Jalankan Background" -ForegroundColor Green -NoNewline; Write-Host "  - Otomatis saat Startup"
-    Write-Host "      [2] " -NoNewline; Write-Host "Tes Koneksi (Kirim Sekali)" -ForegroundColor Cyan -NoNewline; Write-Host "     - Uji telemetry ke Server"
-    Write-Host "      [3] " -NoNewline; Write-Host "Cek Status Agent" -ForegroundColor Yellow -NoNewline; Write-Host "               - Task & Proses Aktif"
-    Write-Host "      [4] " -NoNewline; Write-Host "Restart Agent" -ForegroundColor White -NoNewline; Write-Host "                  - Mulai ulang service"
-    Write-Host "      [5] " -NoNewline; Write-Host "Stop Agent" -ForegroundColor DarkYellow -NoNewline; Write-Host "                     - Hentikan sementara"
-    Write-Host "      [6] " -NoNewline; Write-Host "Uninstall Bersih" -ForegroundColor Red -NoNewline; Write-Host "               - Hapus total tak tersisa"
-    Write-Host ""
-    Write-Host "      [0] Exit"
-    Write-Host "  ____________________________________________________________" -ForegroundColor DarkGray
-    Write-Host ""
-    $choice = Read-Host "  Pilih menu [1,2,3,4,5,6,0]"
+    Write-Host "  root@diagnode" -NoNewline -ForegroundColor Green
+    Write-Host ":" -NoNewline -ForegroundColor White
+    Write-Host "~/agent" -NoNewline -ForegroundColor Cyan
+    Write-Host "$ " -NoNewline -ForegroundColor White
+    $choice = Read-Host "pilih [1-6,0]"
     switch ($choice.Trim()) {{
-        "1" {{ try {{ Install-DiagNodeAgent }} catch {{ Write-Host "  [ERROR] $_" -ForegroundColor Red }}; Read-Host "`n  Tekan Enter untuk kembali ke menu" | Out-Null }}
-        "2" {{ try {{ Test-DiagNodeOnce }} catch {{ Write-Host "  [ERROR] $_" -ForegroundColor Red }}; Read-Host "`n  Tekan Enter untuk kembali ke menu" | Out-Null }}
-        "3" {{ Show-AgentStatus; Read-Host "`n  Tekan Enter untuk kembali ke menu" | Out-Null }}
-        "4" {{ Restart-DiagNodeAgent; Read-Host "`n  Tekan Enter untuk kembali ke menu" | Out-Null }}
-        "5" {{ Stop-DiagNodeAgent; Read-Host "`n  Tekan Enter untuk kembali ke menu" | Out-Null }}
-        "6" {{ Uninstall-DiagNodeAgent; Read-Host "`n  Tekan Enter untuk kembali ke menu" | Out-Null }}
+        "1" {{ try {{ Install-DiagNodeAgent }} catch {{ Write-Host "  [ERROR] $_" -ForegroundColor Red }}; Read-Host "`n  [ENTER] Kembali ke console" | Out-Null }}
+        "2" {{ try {{ Test-DiagNodeOnce }} catch {{ Write-Host "  [ERROR] $_" -ForegroundColor Red }}; Read-Host "`n  [ENTER] Kembali ke console" | Out-Null }}
+        "3" {{ Show-AgentStatus; Read-Host "`n  [ENTER] Kembali ke console" | Out-Null }}
+        "4" {{ Restart-DiagNodeAgent; Read-Host "`n  [ENTER] Kembali ke console" | Out-Null }}
+        "5" {{ Stop-DiagNodeAgent; Read-Host "`n  [ENTER] Kembali ke console" | Out-Null }}
+        "6" {{ Uninstall-DiagNodeAgent; Read-Host "`n  [ENTER] Kembali ke console" | Out-Null }}
         "0" {{ break }}
     }}
 }}

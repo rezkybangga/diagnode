@@ -494,6 +494,15 @@ pub struct InfraDiag {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ThreatLogItem {
+    pub threat_name: String,
+    pub severity: String,
+    pub file_path: String,
+    pub detected_at: String,
+    pub action_status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SecurityDiag {
     pub adblock_active: bool,
     pub adblock_rules_count: u32,
@@ -504,6 +513,8 @@ pub struct SecurityDiag {
     pub threats_detected: u32,
     pub last_scan_status: String,
     pub detail: String,
+    #[serde(default)]
+    pub threat_logs: Vec<ThreatLogItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

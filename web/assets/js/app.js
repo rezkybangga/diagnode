@@ -2180,10 +2180,45 @@ function renderHardwareDiagnosticsGrid(t, deviceType) {
                      </div>
                      <div class="spec-list">
                        <div class="spec-row"><span class="spec-key">Versi Definisi Antivirus</span><span class="spec-val mono">${esc(sec.signature_version || '-')}</span></div>
-                       <div class="spec-row"><span class="spec-key">Ancaman (7 Hari Terakhir)</span><span class="spec-val">${sec.threats_detected > 0 ? `<span class="badge badge-emergency">${sec.threats_detected} Ancaman</span>` : '<span class="badge badge-high">0 (Bersih)</span>'}</span></div>
+                       <div class="spec-row"><span class="spec-key">Ancaman (14 Hari Terakhir)</span><span class="spec-val">${sec.threats_detected > 0 ? `<span class="badge badge-emergency">${sec.threats_detected} Ancaman</span>` : '<span class="badge badge-high">0 (Bersih)</span>'}</span></div>
                        <div class="spec-row"><span class="spec-key">Ringkasan</span><span class="spec-val">${esc(sec.detail)}</span></div>
                      </div>
-                   </div>`
+                   </div>
+                   ${
+                     (sec.threat_logs || []).length
+                       ? `<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-color);">
+                            <div style="font-weight:600;font-size:13px;color:var(--danger);margin-bottom:8px;">&#9888; Log Deteksi Virus / Malware (${sec.threat_logs.length})</div>
+                            <div class="table-responsive">
+                              <table class="noble-table">
+                                <thead>
+                                  <tr>
+                                    <th>Waktu Deteksi</th>
+                                    <th>Nama Virus / Malware</th>
+                                    <th>Tingkat</th>
+                                    <th>Lokasi File Terinfeksi</th>
+                                    <th>Status Penanganan</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  ${sec.threat_logs
+                                    .map(
+                                      (tl) => `
+                                      <tr>
+                                        <td class="mono" style="white-space:nowrap;font-size:12px;">${esc(tl.detected_at)}</td>
+                                        <td><strong style="color:var(--danger);">${esc(tl.threat_name)}</strong></td>
+                                        <td><span class="badge ${tl.severity === 'Severe' || tl.severity === 'High' ? 'badge-emergency' : 'badge-medium'}">${esc(tl.severity)}</span></td>
+                                        <td class="mono" style="font-size:11.5px;word-break:break-all;">${esc(tl.file_path)}</td>
+                                        <td><span class="badge ${tl.action_status.includes('Dikarantina') ? 'badge-high' : 'badge-emergency'}">${esc(tl.action_status)}</span></td>
+                                      </tr>
+                                    `
+                                    )
+                                    .join('')}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>`
+                       : ''
+                   }`
                 : `<p class="text-muted" style="margin-top:6px;">Belum ada laporan keamanan dari Agent. Pastikan PC Client menggunakan versi <code>diagnode-agent</code> terbaru.</p>`
             }
           </div>
@@ -2703,6 +2738,39 @@ async function renderShield(root) {
   const threatCnt = pcs.reduce((acc, d) => acc + (d.latest_telemetry?.security_diag?.threats_detected || 0), 0);
   const totalBlockedDomains = (cfg.builtin_count || 0) + (cfg.custom_blacklist?.length || 0);
 
+  const allThreatLogs = [];
+  for (const d of pcs) {
+    const logs = d.latest_telemetry?.security_diag?.threat_logs || [];
+    for (const tl of logs) {
+      allThreatLogs.push({
+        ...tl,
+        operator_name: d.operator_name,
+        department: d.department,
+        ip: d.static_ip,
+        mac: d.mac_address,
+      });
+    }
+  }
+  allThreatLogs.sort((a, b) => String(b.detected_at).localeCompare(String(a.detected_at)));
+
+  const threatLogRows = allThreatLogs
+    .map(
+      (tl) => `
+      <tr>
+        <td class="mono" style="white-space:nowrap;font-size:12px;">${esc(tl.detected_at)}</td>
+        <td>
+          <div style="font-weight:500;">${esc(tl.operator_name)}</div>
+          <div class="mono text-muted" style="font-size:11px;">${esc(tl.ip)} &bull; ${esc(tl.department)}</div>
+        </td>
+        <td><strong style="color:var(--danger);">${esc(tl.threat_name)}</strong></td>
+        <td><span class="badge ${tl.severity === 'Severe' || tl.severity === 'High' ? 'badge-emergency' : 'badge-medium'}">${esc(tl.severity)}</span></td>
+        <td class="mono" style="font-size:11.5px;word-break:break-all;">${esc(tl.file_path)}</td>
+        <td><span class="badge ${tl.action_status.includes('Dikarantina') ? 'badge-high' : 'badge-emergency'}">${esc(tl.action_status)}</span></td>
+      </tr>
+    `
+    )
+    .join('');
+
   const rows = pcs
     .map((d) => {
       const sec = d.latest_telemetry?.security_diag;
@@ -2846,6 +2914,30 @@ async function renderShield(root) {
               </tr>
             </thead>
             <tbody>${rows || '<tr><td colspan="7" class="text-muted" style="text-align:center;padding:24px;">Belum ada PC/Laptop terdaftar.</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-body">
+        <div class="card-header-flex">
+          <span class="card-title"><i data-feather="alert-octagon"></i> Riwayat Log Deteksi Virus &amp; Malware (${allThreatLogs.length})</span>
+          <span class="badge ${allThreatLogs.length > 0 ? 'badge-emergency' : 'badge-high'}">${allThreatLogs.length > 0 ? `${allThreatLogs.length} Temuan (14 Hari Terakhir)` : 'Seluruh PC Bersih'}</span>
+        </div>
+        <div class="table-responsive">
+          <table class="noble-table">
+            <thead>
+              <tr>
+                <th>Waktu Deteksi</th>
+                <th>PC / Operator</th>
+                <th>Nama Virus / Malware</th>
+                <th>Tingkat</th>
+                <th>Lokasi File Terinfeksi</th>
+                <th>Status Penanganan</th>
+              </tr>
+            </thead>
+            <tbody>${threatLogRows || '<tr><td colspan="6" class="text-muted" style="text-align:center;padding:22px;">Tidak ada virus atau malware yang terdeteksi dalam 14 hari terakhir.</td></tr>'}</tbody>
           </table>
         </div>
       </div>
@@ -3213,37 +3305,49 @@ function renderAgentGuide(root) {
       <div class="card">
         <div class="card-body">
           <div class="card-title" style="margin-bottom:12px;"><i data-feather="list"></i> ${isWin ? 'Tampilan Menu Interaktif di Windows' : isLinux ? 'Menu Interaktif & Perintah Linux' : 'Manajemen Container Docker Agent'}</div>
-          <div class="code-block" style="font-size:12px;">${
+          <div class="code-block" style="font-size:11.5px;line-height:1.45;">${
             isWin
-              ? `____________________________________________________________
-
-             DiagNode Agent Installer &amp; Manager
-____________________________________________________________
-
-      [1] Install &amp; Jalankan Background  - Otomatis saat Startup
-      [2] Tes Koneksi (Kirim Sekali)     - Uji telemetry ke Server
-      [3] Cek Status Agent               - Task &amp; Proses Aktif
-      [4] Restart Agent                  - Mulai ulang service
-      [5] Stop Agent                     - Hentikan sementara
-      [6] Uninstall Bersih               - Hapus total tak tersisa
-
-      [0] Exit
-____________________________________________________________`
+              ? `+======================================================================+
+|   ____  ___    _    ____ _   _  ___  ____  _____    ____ _     ___   |
+|  |  _ \\|_ _|  / \\  / ___| \\ | |/ _ \\|  _ \\| ____|  / ___| |   |_ _|  |
+|  | | | || |  / _ \\| |  _|  \\| | | | | | | |  _|   | |   | |    | |   |
+|  | |_| || | / ___ \\ |_| | |\\  | |_| | |_| | |___  | |___| |___ | |   |
+|  |____/|___/_/   \\_\\____|_| \\_|\\___/|____/|_____|  \\____|_____|___|  |
+|                                                                      |
+|  [SYS::AGENT_MANAGER v2.0]   //   Copyright (c) @rezkybangga         |
++======================================================================+
+|  > [1] ./install --daemon     :: Install &amp; Jalankan Background       |
+|  > [2] ./agent   --once       :: Tes Koneksi &amp; Kirim Telemetry       |
+|  > [3] ./status  --inspect    :: Cek Status Task, PID &amp; Shield       |
+|  > [4] ./service --restart    :: Restart Background Agent            |
+|  > [5] ./service --stop       :: Hentikan Agent Sementara            |
+|  > [6] ./purge   --clean-all  :: Uninstall Bersih Tak Tersisa        |
+|  > [0] exit 0                 :: Keluar dari Console                 |
++----------------------------------------------------------------------+
+|  Copyright (c) 2026 @rezkybangga — DiagNode Telemetry &amp; Shield       |
++======================================================================+
+root@diagnode:~/agent$ pilih [1-6,0]:`
               : isLinux
-              ? `____________________________________________________________
-
-         DiagNode Agent Installer &amp; Manager (Linux)
-____________________________________________________________
-
-      [1] Install &amp; Jalankan Service (systemd)
-      [2] Tes Koneksi (Kirim Telemetry Sekali)
-      [3] Cek Status Agent
-      [4] Restart Agent
-      [5] Stop Agent (Sementara)
-      [6] Uninstall Bersih (Hapus Total Tak Tersisa)
-
-      [0] Exit
-____________________________________________________________`
+              ? `+======================================================================+
+|   ____  ___    _    ____ _   _  ___  ____  _____    ____ _     ___   |
+|  |  _ \\|_ _|  / \\  / ___| \\ | |/ _ \\|  _ \\| ____|  / ___| |   |_ _|  |
+|  | | | || |  / _ \\| |  _|  \\| | | | | | | |  _|   | |   | |    | |   |
+|  | |_| || | / ___ \\ |_| | |\\  | |_| | |_| | |___  | |___| |___ | |   |
+|  |____/|___/_/   \\_\\____|_| \\_|\\___/|____/|_____|  \\____|_____|___|  |
+|                                                                      |
+|  [SYS::AGENT_MANAGER v2.0]   //   Copyright (c) @rezkybangga         |
++======================================================================+
+|  > [1] ./install --systemd    :: Install &amp; Jalankan Service Otomatis |
+|  > [2] ./agent   --once       :: Tes Koneksi &amp; Kirim Telemetry       |
+|  > [3] ./status  --inspect    :: Cek Status Service, PID &amp; Shield    |
+|  > [4] ./service --restart    :: Restart Background Service          |
+|  > [5] ./service --stop       :: Hentikan Service Sementara          |
+|  > [6] ./purge   --clean-all  :: Uninstall Bersih Tak Tersisa        |
+|  > [0] exit 0                 :: Keluar dari Console                 |
++----------------------------------------------------------------------+
+|  (c) 2026 rezkybangga — DiagNode Telemetry &amp; Security Shield         |
++======================================================================+
+root@diagnode:~/agent$ pilih [1-6,0] >`
               : `# Cek log real-time container agent
 docker logs -f diagnode-agent
 
