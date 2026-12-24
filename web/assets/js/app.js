@@ -23,6 +23,8 @@ const state = {
   agentPlatformTab: 'windows',
   shieldConfig: { custom_blacklist: [], custom_whitelist: [], builtin_count: 0 },
   recoveryMac: null,
+  apViewMode: 'table',
+  apQuickFilter: 'all',
   charts: {},
   sse: null,
   pollTimer: null,
@@ -1311,23 +1313,40 @@ function renderDevices(root) {
   `;
 }
 
-// -------------------- View: Access Point (UniFi & lainnya) --------------------
+// -------------------- View: Access Point (Modern Enterprise NOC Style) --------------------
 function renderAccessPoints(root) {
   const siteCats = getAllSiteCategories();
+  const allAps = state.devices.filter((d) => d.device_type === 'access_point');
+  const totalAp = allAps.length;
+  const upAp = allAps.filter((d) => d.online).length;
+  const downAp = totalAp - upAp;
+  const sshReadyCnt = allAps.filter((d) => d.ssh_username && d.ssh_username.trim()).length;
+  const autoRebootCnt = allAps.filter((d) => d.auto_reboot_enabled).length;
+  const totalClients = allAps.reduce((acc, d) => acc + (d.latest_telemetry?.infra_diag?.active_clients || 0), 0);
+  const latencies = allAps
+    .map((d) => d.latest_telemetry?.infra_diag?.ping_latency_ms)
+    .filter((v) => typeof v === 'number' && v >= 0);
+  const avgPing = latencies.length
+    ? (latencies.reduce((a, b) => a + b, 0) / latencies.length).toFixed(1)
+    : '-';
+  const availPct = totalAp > 0 ? Math.round((upAp / totalAp) * 100) : 0;
+
   const siteNames = [
     ...new Set([
       ...state.sites
         .filter((s) => state.filterSiteCategory === 'all' || s.category === state.filterSiteCategory)
         .map((s) => s.name),
-      ...state.devices
-        .filter((d) => d.device_type === 'access_point' && (state.filterSiteCategory === 'all' || getSiteCategoryForDevice(d) === state.filterSiteCategory))
+      ...allAps
+        .filter((d) => state.filterSiteCategory === 'all' || getSiteCategoryForDevice(d) === state.filterSiteCategory)
         .map((d) => d.department),
     ]),
   ].filter(Boolean).sort();
 
-  const totalAp = state.devices.filter((d) => d.device_type === 'access_point').length;
-  const list = state.devices.filter((d) => {
-    if (d.device_type !== 'access_point') return false;
+  const list = allAps.filter((d) => {
+    if (state.apQuickFilter === 'up' && !d.online) return false;
+    if (state.apQuickFilter === 'down' && d.online) return false;
+    if (state.apQuickFilter === 'ssh' && !(d.ssh_username && d.ssh_username.trim())) return false;
+    if (state.apQuickFilter === 'sched' && !d.auto_reboot_enabled) return false;
     if (state.filterCategory !== 'all') {
       if ((d.overall_health?.category || 'pending') !== state.filterCategory) return false;
     }
@@ -1342,56 +1361,117 @@ function renderAccessPoints(root) {
     return true;
   });
 
-  const rows = list
+  const renderLatencyPill = (ms) => {
+    if (ms == null) return '<span class="text-muted mono" style="font-size:11.5px;">Ping: -</span>';
+    const cls = ms <= 15 ? 'var(--success)' : ms <= 60 ? 'var(--warning-dark)' : 'var(--danger)';
+    return `<span class="mono" style="font-size:11.5px;font-weight:600;color:${cls};">${ms.toFixed(1)} ms</span>`;
+  };
+
+  const renderHealthMeter = (h) => {
+    if (!h) return '<span class="badge badge-neutral">Menunggu</span>';
+    const sc = h.score ?? 0;
+    const color = scoreHex(sc);
+    const shortLbl =
+      h.category === 'high_performance'
+        ? 'High'
+        : h.category === 'medium_performance'
+        ? 'Medium'
+        : h.category === 'low_performance'
+        ? 'Low'
+        : 'Darurat';
+    return `
+      <div class="ap-health-wrap">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+          <strong style="font-size:13px;color:${color};">${sc}%</strong>
+          <span style="font-size:11px;font-weight:600;color:${color};">${shortLbl}</span>
+        </div>
+        <div class="ap-health-bar">
+          <div class="ap-health-fill" style="width:${Math.min(100, sc)}%;background:${color};"></div>
+        </div>
+      </div>
+    `;
+  };
+
+  const tableRows = list
     .map((d) => {
       const t = d.latest_telemetry;
       const inf = t?.infra_diag;
       const h = d.overall_health;
-      const vendorModel = inf ? `${esc(inf.vendor)} ${esc(inf.model)}` : esc(d.notes || 'Access Point');
+      const vendorModel = inf ? `${esc(inf.vendor)} ${esc(inf.model)}` : esc(d.device_model || d.notes || 'Access Point');
       const uplink = inf
-        ? `<span class="badge ${inf.uplink_speed_mbps >= 1000 ? 'badge-high' : 'badge-medium'}">${esc(inf.uplink_label)}</span>`
-        : '-';
-      const latency = inf?.ping_latency_ms != null ? `${inf.ping_latency_ms.toFixed(1)} ms` : '-';
-      const clientsCh = inf
-        ? `<strong>${inf.active_clients}</strong> client<div class="text-muted" style="font-size:11px;">${esc(inf.wifi_channel || '-')}</div>`
-        : '-';
-      const tempPoe = inf
-        ? `${inf.board_temp_c.toFixed(0)}°C &bull; ${inf.poe_watts > 0 ? `${inf.poe_watts.toFixed(1)}W PoE` : 'DC'}`
-        : '-';
-
+        ? `<span class="badge ${inf.uplink_speed_mbps >= 1000 ? 'badge-high' : 'badge-medium'}" style="font-size:11px;">${esc(inf.uplink_label)}</span>`
+        : '<span class="text-muted">-</span>';
       const triggerLbl = (d.probe_mode || 'ping').toUpperCase().replace('_', '+');
-      const sshReady = d.ssh_username && d.ssh_username.trim() ? '<span class="badge badge-high" style="padding:1px 5px;font-size:10px;margin-left:3px;" title="SSH tersimpan permanen">SSH OK</span>' : '';
-      const schedBadge = d.auto_reboot_enabled
-        ? `<span class="badge badge-medium" style="padding:1px 5px;font-size:10px;margin-left:3px;" title="Auto-Restart aktif setiap ${d.auto_reboot_interval_days || 7} hari jam ${esc(d.auto_reboot_time || '03:00')} WIB">Auto-Reboot ${d.auto_reboot_interval_days || 7}h @ ${esc(d.auto_reboot_time || '03:00')}</span>`
+      const hasSsh = Boolean(d.ssh_username && d.ssh_username.trim());
+      const sshBadge = hasSsh
+        ? '<span class="badge badge-high" style="padding:1px 6px;font-size:10px;" title="Kredensial SSH tersimpan permanen">SSH</span>'
         : '';
+      const schedBadge = d.auto_reboot_enabled
+        ? `<span class="badge badge-medium" style="padding:1px 6px;font-size:10px;" title="Auto-Restart setiap ${d.auto_reboot_interval_days || 7} hari jam ${esc(d.auto_reboot_time || '03:00')} WIB">&#8635; ${d.auto_reboot_interval_days || 7}h @ ${esc(d.auto_reboot_time || '03:00')}</span>`
+        : '';
+
       return `
-        <tr>
+        <tr class="ap-row ${d.online ? 'is-up' : 'is-down'}">
+          <td>
+            <div class="ap-identity">
+              <div class="ap-icon-orb ${d.online ? 'up' : 'down'}" title="${d.online ? 'Online / UP' : 'Offline / DOWN'}">
+                <i data-feather="${d.online ? 'wifi' : 'wifi-off'}"></i>
+              </div>
+              <div>
+                <div class="ap-name">${esc(d.operator_name)}</div>
+                <div class="ap-subline">
+                  <span>${esc(d.department)}</span>
+                  <span>&bull;</span>
+                  <span>${esc(d.location)}</span>
+                </div>
+                ${!d.online && d.down_mute_note ? `<div class="badge badge-neutral" style="margin-top:4px;font-size:10.5px;white-space:normal;">&#128263; ${esc(d.down_mute_note)}</div>` : ''}
+              </div>
+            </div>
+          </td>
           <td>
             ${powerStatusBadge(d.online)}
             ${deviceUptimeHtml(d)}
-            ${!d.online && d.down_mute_note ? `<div class="badge badge-neutral" style="margin-top:3px;font-size:10.5px;white-space:normal;">&#128263; ${esc(d.down_mute_note)}</div>` : ''}
           </td>
           <td>
-            <div style="font-weight:500;color:var(--text-main);">${esc(d.operator_name)}</div>
-            <div class="text-muted" style="font-size:12px;">${esc(d.department)} &bull; ${esc(d.location)}</div>
+            <div style="font-weight:500;font-size:13px;color:var(--text-main);">${vendorModel}</div>
+            <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-top:4px;">
+              <span class="badge badge-neutral mono" style="padding:1px 6px;font-size:10px;">FW ${esc(inf?.firmware_version || '-')}</span>
+              <span class="badge badge-primary" style="padding:1px 6px;font-size:10px;">${triggerLbl}</span>
+              ${sshBadge}
+              ${schedBadge}
+            </div>
           </td>
           <td>
-            <div style="font-weight:500;">${vendorModel}</div>
-            <div class="mono text-muted" style="font-size:11px;">FW: ${esc(inf?.firmware_version || '-')} &bull; <span class="badge badge-primary" style="padding:1px 5px;font-size:10px;">${triggerLbl}</span>${sshReady}${schedBadge}</div>
+            <span class="ap-ip-chip mono">${esc(d.static_ip)}</span>
+            <div class="mono text-muted" style="font-size:11px;margin-top:4px;">${esc(d.mac_address)}</div>
           </td>
           <td>
-            <div class="mono">${esc(d.mac_address)}</div>
-            <div class="mono text-muted" style="font-size:11.5px;">IP: ${esc(d.static_ip)}</div>
+            <div>${uplink}</div>
+            <div style="margin-top:4px;">${renderLatencyPill(inf?.ping_latency_ms)}</div>
           </td>
-          <td>${uplink}<div class="text-muted mono" style="font-size:11px;margin-top:2px;">Ping: ${latency}</div></td>
-          <td>${clientsCh}</td>
-          <td>${tempPoe}</td>
-          <td>${healthBadge(h)}</td>
           <td>
-            <div class="action-dropdown">
-              <button type="button" class="btn btn-outline-primary btn-sm" onclick="openActionMenu(event, '${esc(d.mac_address)}')">
-                Aksi &#9662;
+            <div style="font-size:12.5px;"><strong>${inf ? inf.active_clients : 0}</strong> <span class="text-muted">client</span></div>
+            <div class="text-muted" style="font-size:11px;margin-top:2px;">
+              ${inf ? `${inf.board_temp_c.toFixed(0)}°C &bull; ${inf.poe_watts > 0 ? `${inf.poe_watts.toFixed(1)}W PoE` : 'DC'}` : '-'}
+            </div>
+          </td>
+          <td>${renderHealthMeter(h)}</td>
+          <td>
+            <div class="ap-quick-actions">
+              <button type="button" class="ap-icon-act" onclick="triggerProbe('${esc(d.mac_address)}')" title="Cek Kesehatan / Probe Sekarang">
+                <i data-feather="activity"></i>
               </button>
+              <button type="button" class="ap-icon-act act-reboot" onclick="openRebootApModal('${esc(d.mac_address)}')" title="SSH Reboot &amp; Jadwal Auto-Restart">
+                <i data-feather="rotate-cw"></i>
+              </button>
+              <button type="button" class="ap-icon-act" onclick="openLogModal('${esc(d.mac_address)}')" title="Live Ping &amp; Log">
+                <i data-feather="terminal"></i>
+              </button>
+              <div class="action-dropdown">
+                <button type="button" class="btn btn-outline-primary btn-sm" onclick="openActionMenu(event, '${esc(d.mac_address)}')" style="padding:5px 9px;">
+                  Aksi &#9662;
+                </button>
+              </div>
             </div>
           </td>
         </tr>
@@ -1399,23 +1479,170 @@ function renderAccessPoints(root) {
     })
     .join('');
 
+  const cardItems = list
+    .map((d) => {
+      const inf = d.latest_telemetry?.infra_diag;
+      const h = d.overall_health;
+      const vendorModel = inf ? `${esc(inf.vendor)} ${esc(inf.model)}` : esc(d.device_model || d.notes || 'Access Point');
+      const hasSsh = Boolean(d.ssh_username && d.ssh_username.trim());
+      return `
+        <div class="ap-card-item ${d.online ? 'is-up' : 'is-down'}">
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;">
+            <div class="ap-identity">
+              <div class="ap-icon-orb ${d.online ? 'up' : 'down'}">
+                <i data-feather="${d.online ? 'wifi' : 'wifi-off'}"></i>
+              </div>
+              <div>
+                <div class="ap-name">${esc(d.operator_name)}</div>
+                <div class="ap-subline">${esc(d.department)} &bull; ${esc(d.location)}</div>
+              </div>
+            </div>
+            ${powerStatusBadge(d.online)}
+          </div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <span class="ap-ip-chip mono">${esc(d.static_ip)}</span>
+            <span class="mono text-muted" style="font-size:11px;">${esc(d.mac_address)}</span>
+          </div>
+
+          <div class="ap-card-metrics">
+            <div class="ap-metric-box">
+              <div class="ap-metric-lbl">Uptime / Status</div>
+              <div class="ap-metric-val" style="font-size:12px;">${deviceUptimeHtml(d)}</div>
+            </div>
+            <div class="ap-metric-box">
+              <div class="ap-metric-lbl">Uplink &amp; Ping</div>
+              <div class="ap-metric-val" style="font-size:12px;">${inf ? esc(inf.uplink_label) : '-'} &bull; ${renderLatencyPill(inf?.ping_latency_ms)}</div>
+            </div>
+            <div class="ap-metric-box">
+              <div class="ap-metric-lbl">Model / FW</div>
+              <div class="ap-metric-val" style="font-size:11.5px;">${vendorModel}</div>
+            </div>
+            <div class="ap-metric-box">
+              <div class="ap-metric-lbl">Client &amp; PoE</div>
+              <div class="ap-metric-val" style="font-size:12px;">${inf ? `${inf.active_clients} client &bull; ${inf.poe_watts > 0 ? `${inf.poe_watts.toFixed(1)}W` : 'DC'}` : '-'}</div>
+            </div>
+          </div>
+
+          <div>${renderHealthMeter(h)}</div>
+
+          <div class="ap-card-footer">
+            <div style="display:flex;gap:4px;flex-wrap:wrap;">
+              ${hasSsh ? '<span class="badge badge-high" style="font-size:10px;">SSH OK</span>' : ''}
+              ${d.auto_reboot_enabled ? `<span class="badge badge-medium" style="font-size:10px;">&#8635; ${d.auto_reboot_interval_days || 7}h @ ${esc(d.auto_reboot_time || '03:00')}</span>` : ''}
+            </div>
+            <div class="ap-quick-actions">
+              <button type="button" class="ap-icon-act" onclick="triggerProbe('${esc(d.mac_address)}')" title="Probe">
+                <i data-feather="activity"></i>
+              </button>
+              <button type="button" class="ap-icon-act act-reboot" onclick="openRebootApModal('${esc(d.mac_address)}')" title="SSH Reboot">
+                <i data-feather="rotate-cw"></i>
+              </button>
+              <button type="button" class="ap-icon-act" onclick="openLogModal('${esc(d.mac_address)}')" title="Log &amp; Ping">
+                <i data-feather="terminal"></i>
+              </button>
+              <div class="action-dropdown">
+                <button type="button" class="btn btn-outline-primary btn-sm" onclick="openActionMenu(event, '${esc(d.mac_address)}')" style="padding:4px 8px;">
+                  Aksi &#9662;
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
   root.innerHTML = `
     <div class="page-header">
       <div>
-        <h3 class="page-title">Monitoring Access Point (UniFi &amp; Merek Lainnya)</h3>
-        <p class="page-subtitle">Pemantauan agentless kondisi Access Point (UP/DOWN, Uptime, Ping, Uplink Gigabit, Client, Suhu, PoE &amp; SSH Reboot)</p>
+        <h3 class="page-title">Monitoring Access Point</h3>
+        <p class="page-subtitle">NOC Real-time Wireless Infrastructure — Status UP/DOWN, Uptime, Uplink, PoE, Performa &amp; SSH Auto-Restart</p>
       </div>
       <div class="header-actions">
+        <button class="btn btn-light" onclick="refreshAll(false, true)">
+          <i data-feather="refresh-cw"></i> Refresh
+        </button>
         <button class="btn btn-primary" onclick="state.registerTab='access_point'; navigate('register')">
           <i data-feather="plus"></i> Tambah Access Point
         </button>
       </div>
     </div>
 
+    <!-- Modern Enterprise KPI Strip -->
+    <div class="ap-kpi-grid">
+      <div class="ap-kpi-card">
+        <div>
+          <div class="ap-kpi-label">Total Access Point</div>
+          <div class="ap-kpi-num">${totalAp}</div>
+          <div class="ap-kpi-sub">${sshReadyCnt} SSH Ready &bull; ${autoRebootCnt} Auto-Reboot</div>
+        </div>
+        <div class="kpi-icon-box primary"><i data-feather="wifi"></i></div>
+      </div>
+
+      <div class="ap-kpi-card kpi-up">
+        <div>
+          <div class="ap-kpi-label">Online (UP)</div>
+          <div class="ap-kpi-num" style="color:var(--success);">${upAp}</div>
+          <div class="ap-kpi-sub">${availPct}% Ketersediaan Jaringan</div>
+        </div>
+        <div class="kpi-icon-box success"><i data-feather="check-circle"></i></div>
+      </div>
+
+      <div class="ap-kpi-card kpi-down">
+        <div>
+          <div class="ap-kpi-label">Offline (DOWN)</div>
+          <div class="ap-kpi-num" style="color:${downAp > 0 ? 'var(--danger)' : 'var(--text-main)'};">${downAp}</div>
+          <div class="ap-kpi-sub">${downAp > 0 ? 'Perlu pengecekan segera' : 'Seluruh AP aktif normal'}</div>
+        </div>
+        <div class="kpi-icon-box danger"><i data-feather="wifi-off"></i></div>
+      </div>
+
+      <div class="ap-kpi-card kpi-clients">
+        <div>
+          <div class="ap-kpi-label">Client &amp; Rata-rata Ping</div>
+          <div class="ap-kpi-num">${totalClients}</div>
+          <div class="ap-kpi-sub">Avg Latency: <strong class="mono">${avgPing} ms</strong></div>
+        </div>
+        <div class="kpi-icon-box primary"><i data-feather="users"></i></div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-body">
+        <!-- Quick Filter Pills & View Switcher -->
+        <div class="ap-toolbar-top">
+          <div class="ap-quick-pills">
+            <button type="button" class="ap-pill-btn ${state.apQuickFilter === 'all' ? 'active' : ''}" onclick="state.apQuickFilter='all'; state.filterOnline='all'; renderCurrentView();">
+              Semua <span class="ap-pill-count">${totalAp}</span>
+            </button>
+            <button type="button" class="ap-pill-btn pill-up ${state.apQuickFilter === 'up' ? 'active' : ''}" onclick="state.apQuickFilter='up'; state.filterOnline='all'; renderCurrentView();">
+              UP <span class="ap-pill-count">${upAp}</span>
+            </button>
+            <button type="button" class="ap-pill-btn pill-down ${state.apQuickFilter === 'down' ? 'active' : ''}" onclick="state.apQuickFilter='down'; state.filterOnline='all'; renderCurrentView();">
+              DOWN <span class="ap-pill-count">${downAp}</span>
+            </button>
+            <button type="button" class="ap-pill-btn ${state.apQuickFilter === 'ssh' ? 'active' : ''}" onclick="state.apQuickFilter='ssh'; renderCurrentView();">
+              SSH Ready <span class="ap-pill-count">${sshReadyCnt}</span>
+            </button>
+            <button type="button" class="ap-pill-btn ${state.apQuickFilter === 'sched' ? 'active' : ''}" onclick="state.apQuickFilter='sched'; renderCurrentView();">
+              Auto-Reboot <span class="ap-pill-count">${autoRebootCnt}</span>
+            </button>
+          </div>
+
+          <div class="ap-view-toggle">
+            <button type="button" class="ap-view-btn ${state.apViewMode !== 'grid' ? 'active' : ''}" onclick="state.apViewMode='table'; renderCurrentView();">
+              <i data-feather="list" style="width:14px;height:14px;"></i> Tabel
+            </button>
+            <button type="button" class="ap-view-btn ${state.apViewMode === 'grid' ? 'active' : ''}" onclick="state.apViewMode='grid'; renderCurrentView();">
+              <i data-feather="grid" style="width:14px;height:14px;"></i> Kartu
+            </button>
+          </div>
+        </div>
+
+        <!-- Detailed Filters -->
         <div class="filter-bar">
-          <select class="form-control" style="max-width:220px;" onchange="state.filterCategory=this.value; renderCurrentView();">
+          <select class="form-control" style="max-width:210px;" onchange="state.filterCategory=this.value; renderCurrentView();">
             <option value="all" ${state.filterCategory === 'all' ? 'selected' : ''}>Semua Kategori Performa</option>
             <option value="high_performance" ${state.filterCategory === 'high_performance' ? 'selected' : ''}>High Performance (80–100%)</option>
             <option value="medium_performance" ${state.filterCategory === 'medium_performance' ? 'selected' : ''}>Medium Performance (50–79%)</option>
@@ -1423,47 +1650,48 @@ function renderAccessPoints(root) {
             <option value="emergency" ${state.filterCategory === 'emergency' ? 'selected' : ''}>Darurat (&lt;30%)</option>
           </select>
 
-          <select class="form-control" style="max-width:190px;" onchange="state.filterOnline=this.value; renderCurrentView();">
+          <select class="form-control" style="max-width:185px;" onchange="state.filterOnline=this.value; state.apQuickFilter='all'; renderCurrentView();">
             <option value="all" ${state.filterOnline === 'all' ? 'selected' : ''}>Semua Status Device</option>
             <option value="on" ${state.filterOnline === 'on' ? 'selected' : ''}>UP (Aktif / Online)</option>
             <option value="off" ${state.filterOnline === 'off' ? 'selected' : ''}>DOWN (Putus / Offline)</option>
           </select>
 
-          <select class="form-control" style="max-width:190px;" onchange="state.filterSiteCategory=this.value; state.filterDept='all'; renderCurrentView();">
+          <select class="form-control" style="max-width:185px;" onchange="state.filterSiteCategory=this.value; state.filterDept='all'; renderCurrentView();">
             <option value="all" ${state.filterSiteCategory === 'all' ? 'selected' : ''}>Semua Kategori Site</option>
             ${siteCats.map((cat) => `<option value="${esc(cat)}" ${state.filterSiteCategory === cat ? 'selected' : ''}>${esc(cat)}</option>`).join('')}
           </select>
 
-          <select class="form-control" style="max-width:240px;" onchange="state.filterDept=this.value; renderCurrentView();">
+          <select class="form-control" style="max-width:230px;" onchange="state.filterDept=this.value; renderCurrentView();">
             <option value="all">Semua Site / Group</option>
             ${siteNames.map((dep) => `<option value="${esc(dep)}" ${state.filterDept === dep ? 'selected' : ''}>${esc(dep)}</option>`).join('')}
           </select>
 
-          <button type="button" class="btn btn-light btn-sm" onclick="resetDeviceFilters()">Reset</button>
-          <span class="badge badge-neutral ms-auto">Tampil ${list.length} / ${totalAp} AP</span>
+          <button type="button" class="btn btn-light btn-sm" onclick="state.apQuickFilter='all'; resetDeviceFilters()">Reset</button>
+          <span class="badge badge-neutral ms-auto">Menampilkan ${list.length} / ${totalAp} AP</span>
         </div>
 
         ${
           list.length
-            ? `<div class="table-responsive">
-                 <table class="noble-table">
-                   <thead>
-                     <tr>
-                       <th>Status Device</th>
-                       <th>Nama AP / Site Group</th>
-                       <th>Vendor &amp; Model</th>
-                       <th>MAC &amp; IP Static</th>
-                       <th>Uplink &amp; Ping</th>
-                       <th>Client / Channel</th>
-                       <th>Suhu / PoE</th>
-                       <th>Performa / Kesehatan</th>
-                       <th>Aksi</th>
-                     </tr>
-                   </thead>
-                   <tbody>${rows}</tbody>
-                 </table>
-               </div>`
-            : `<p class="text-muted" style="text-align:center;padding:28px 0;">
+            ? state.apViewMode === 'grid'
+              ? `<div class="ap-cards-grid">${cardItems}</div>`
+              : `<div class="table-responsive">
+                   <table class="ap-table">
+                     <thead>
+                       <tr>
+                         <th>Access Point &amp; Lokasi</th>
+                         <th>Status &amp; Uptime</th>
+                         <th>Perangkat &amp; Fitur</th>
+                         <th>IP &amp; MAC</th>
+                         <th>Uplink &amp; Ping</th>
+                         <th>Client &amp; Daya</th>
+                         <th>Performa</th>
+                         <th>Aksi Cepat</th>
+                       </tr>
+                     </thead>
+                     <tbody>${tableRows}</tbody>
+                   </table>
+                 </div>`
+            : `<p class="text-muted" style="text-align:center;padding:34px 0;">
                  Tidak ada Access Point yang cocok dengan filter saat ini.
                </p>`
         }

@@ -1520,3 +1520,435 @@ table.noble-table tbody tr:hover {
   height: 36px;
   border: 2px solid var(--primary-soft);
 }
+
+
+/* ==========================================================================
+   Modern Enterprise Access Point NOC Monitoring Styles
+   ========================================================================== */
+.ap-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 16px;
+  margin-bottom: 18px;
+}
+
+.ap-kpi-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  padding: 16px 18px;
+  box-shadow: var(--card-shadow);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  position: relative;
+  overflow: hidden;
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.ap-kpi-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+}
+
+.ap-kpi-card::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+  background: var(--primary);
+}
+.ap-kpi-card.kpi-up::before { background: var(--success); }
+.ap-kpi-card.kpi-down::before { background: var(--danger); }
+.ap-kpi-card.kpi-clients::before { background: #0ea5e9; }
+
+.ap-kpi-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.ap-kpi-num {
+  font-size: 24px;
+  font-weight: 700;
+  color: var(--text-main);
+  line-height: 1.15;
+}
+
+.ap-kpi-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 4px;
+}
+
+.ap-toolbar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.ap-quick-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ap-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-color);
+  background: transparent;
+  color: var(--text-body);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.ap-pill-btn:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.ap-pill-btn.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+}
+
+.ap-pill-btn.active.pill-up {
+  background: var(--success);
+  border-color: var(--success);
+}
+
+.ap-pill-btn.active.pill-down {
+  background: var(--danger);
+  border-color: var(--danger);
+}
+
+.ap-pill-count {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(121, 135, 161, 0.16);
+}
+
+.ap-pill-btn.active .ap-pill-count {
+  background: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.ap-view-toggle {
+  display: inline-flex;
+  background: var(--bg-body);
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  padding: 3px;
+  gap: 3px;
+}
+
+.ap-view-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ap-view-btn.active {
+  background: var(--bg-card);
+  color: var(--primary);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+}
+
+.ap-table {
+  border-collapse: separate;
+  border-spacing: 0 6px;
+  width: 100%;
+}
+
+.ap-table thead th {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--text-muted);
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-color);
+  white-space: nowrap;
+}
+
+.ap-table tbody tr.ap-row {
+  background: var(--bg-card);
+  transition: background 0.15s ease, transform 0.12s ease;
+}
+
+.ap-table tbody tr.ap-row:hover {
+  background: rgba(101, 113, 255, 0.045);
+}
+
+.ap-table tbody tr.ap-row td {
+  padding: 12px;
+  vertical-align: middle;
+  border-top: 1px solid var(--border-color);
+  border-bottom: 1px solid var(--border-color);
+}
+
+.ap-table tbody tr.ap-row td:first-child {
+  border-left: 3px solid var(--success);
+  border-radius: 8px 0 0 8px;
+}
+
+.ap-table tbody tr.ap-row.is-down td:first-child {
+  border-left-color: var(--danger);
+}
+
+.ap-table tbody tr.ap-row.is-down {
+  background: rgba(255, 51, 102, 0.03);
+}
+
+.ap-table tbody tr.ap-row td:last-child {
+  border-right: 1px solid var(--border-color);
+  border-radius: 0 8px 8px 0;
+}
+
+.ap-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.ap-icon-orb {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  position: relative;
+}
+
+.ap-icon-orb.up {
+  background: rgba(5, 163, 74, 0.12);
+  color: var(--success);
+}
+
+.ap-icon-orb.down {
+  background: rgba(255, 51, 102, 0.12);
+  color: var(--danger);
+}
+
+.ap-icon-orb svg {
+  width: 18px;
+  height: 18px;
+}
+
+.ap-name {
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--text-main);
+  line-height: 1.25;
+}
+
+.ap-subline {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ap-ip-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background: rgba(101, 113, 255, 0.09);
+  color: var(--primary);
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.ap-health-wrap {
+  min-width: 120px;
+}
+
+.ap-health-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(121, 135, 161, 0.18);
+  overflow: hidden;
+  margin-top: 5px;
+}
+
+.ap-health-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.3s ease;
+}
+
+.ap-quick-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ap-icon-act {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  border: 1px solid var(--border-color);
+  background: var(--bg-card);
+  color: var(--text-body);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.ap-icon-act svg {
+  width: 14px;
+  height: 14px;
+}
+
+.ap-icon-act:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.ap-icon-act.act-reboot:hover {
+  border-color: var(--warning-dark);
+  color: var(--warning-dark);
+  background: var(--warning-soft);
+}
+
+/* Grid Card View for Access Points */
+.ap-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: 16px;
+}
+
+.ap-card-item {
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-top: 3px solid var(--success);
+  border-radius: 10px;
+  padding: 16px;
+  box-shadow: var(--card-shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  transition: transform 0.15s ease, box-shadow 0.15s ease;
+}
+
+.ap-card-item.is-down {
+  border-top-color: var(--danger);
+}
+
+.ap-card-item:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.1);
+}
+
+.ap-card-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+}
+
+.ap-metric-box {
+  background: var(--bg-body);
+  border: 1px solid var(--border-color);
+  border-radius: 7px;
+  padding: 8px 10px;
+}
+
+.ap-metric-lbl {
+  font-size: 10.5px;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.ap-metric-val {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-main);
+  margin-top: 2px;
+}
+
+.ap-card-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-color);
+}
+
+/* Dark theme adjustments for AP NOC UI */
+body.dark-theme .ap-kpi-card,
+body.dark-theme .ap-table tbody tr.ap-row,
+body.dark-theme .ap-card-item {
+  background: #0c1427;
+  border-color: #172340;
+}
+
+body.dark-theme .ap-table tbody tr.ap-row td {
+  border-color: #172340;
+}
+
+body.dark-theme .ap-table tbody tr.ap-row:hover {
+  background: #13203d;
+}
+
+body.dark-theme .ap-metric-box,
+body.dark-theme .ap-view-toggle {
+  background: #070d19;
+  border-color: #172340;
+}
+
+body.dark-theme .ap-icon-act {
+  background: #070d19;
+  border-color: #172340;
+  color: #cbd5e1;
+}
+
+@media (max-width: 1100px) {
+  .ap-kpi-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .ap-kpi-grid {
+    grid-template-columns: 1fr;
+  }
+}
